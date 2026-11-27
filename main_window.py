@@ -1,23 +1,31 @@
-"""Головне вікно CAN Battery Monitor."""
+"""Main window of CAN Battery Monitor."""
 from __future__ import annotations
 
+import math
+import time
+from collections import deque
+
 import config
+import recorder
 import styles
-from battery_protocol import BatteryStore
+from app_icon import make_icon
 from can_adapter import AdapterError, CanAdapter, list_serial_ports
 from can_frame import FrameParseError, format_frame, parse_text_frame
+from i18n import available_languages, get_language, set_language, tr
+from protocols import create_store, protocol_settings
 
-from PySide6.QtCore import QPointF, Qt, QTimer, Signal
+from PySide6.QtCore import QPointF, QSettings, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QPainter, QPen, QPolygonF, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel,
-    QLineEdit, QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QPushButton,
-    QSplitter, QVBoxLayout, QWidget,
+    QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QPushButton,
+    QScrollArea, QSplitter, QVBoxLayout, QWidget,
 )
 
-DEMO_KEY = "__demo__"
+DEMO_KEY = "__demo__"          # data of the DEMO item in the COM port list
+NO_VALUE = "--"                # shown when a value is not available
 
-# Види рядків журналу
+# Kinds of log lines
 RX, TX, SYS, ERR, WARN = range(5)
 _LOG_COLORS = {
     RX: styles.GREEN,
@@ -27,9 +35,13 @@ _LOG_COLORS = {
     WARN: styles.AMBER,
 }
 
+# Order of the values in the "Pack ..." line and in the extra details line
+_SUMMARY_ORDER = ["pack", "delta", "current", "soc", "soh", "temp_avg"]
+_DETAILS_ORDER = ["charge_limit", "discharge_limit", "requests", "flags", "modules", "vendor"]
+
 
 class ChevronComboBox(QComboBox):
-    """QComboBox зі стрілкою розкриття, намальованою програмно."""
+    """QComboBox with a drop-down arrow drawn in code."""
 
     about_to_show = Signal()
 
@@ -57,8 +69,25 @@ class ChevronComboBox(QComboBox):
         ]))
 
 
+class Lamp(QLabel):
+    """Round activity lamp: gray (no data), green (value just received), orange (stale)."""
+
+    _COLORS = {"idle": styles.LED_IDLE, "active": styles.LED_ACTIVE, "stale": styles.LED_STALE}
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setFixedSize(styles.LED_SIZE, styles.LED_SIZE)
+        self._state = ""
+        self.set_state("idle")
+
+    def set_state(self, state: str) -> None:
+        if state != self._state:
+            self._state = state
+            self.setStyleSheet(styles.led_style(self._COLORS[state]))
+
+
 class ValueRow(QFrame):
-    """Компактний рядок: назва зліва, значення справа."""
+    """Compact row: activity lamp and name on the left, value on the right."""
 
     def __init__(self, name: str) -> None:
         super().__init__()
@@ -67,22 +96,32 @@ class ValueRow(QFrame):
         layout.setContentsMargins(styles.ROW_PAD_H, styles.ROW_PAD_V,
                                   styles.ROW_PAD_H, styles.ROW_PAD_V)
         layout.setSpacing(0)
+        self._lamp = Lamp()
         self._name = QLabel(name)
         self._name.setObjectName("rowName")
-        self._value = QLabel("---")
+        self._value = QLabel(NO_VALUE)
         self._value.setObjectName("rowValue")
         self._value.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        layout.addWidget(self._lamp, 0, Qt.AlignmentFlag.AlignVCenter)
+        layout.addSpacing(8)
         layout.addWidget(self._name)
         layout.addStretch(1)
         layout.addWidget(self._value)
-        self._warn = False
+        self._state = ""
 
-    def set_value(self, text: str, warn: bool = False) -> None:
+    def set_name(self, name: str) -> None:
+        self._name.setText(name)
+
+    def set_lamp(self, state: str) -> None:
+        self._lamp.set_state(state)
+
+    def set_value(self, text: str, state: str = "") -> None:
+        """state: "" (normal), "warn" (suspicious), "max" (highest) or "min" (lowest)."""
         if self._value.text() != text:
             self._value.setText(text)
-        if warn != self._warn:
-            self._warn = warn
-            self._value.setProperty("state", "warn" if warn else "")
+        if state != self._state:
+            self._state = state
+            self._value.setProperty("state", state)
             style = self._value.style()
             style.unpolish(self._value)
             style.polish(self._value)
@@ -95,34 +134,88 @@ def _divider() -> QFrame:
     return line
 
 
+def _clear_layout(layout) -> None:
+    """Remove and delete all widgets of a layout."""
+    while layout.count():
+        item = layout.takeAt(0)
+        widget = item.widget()
+        if widget is not None:
+            widget.setParent(None)
+            widget.deleteLater()
+
+
+def _extreme_states(values: list) -> list[str]:
+    """For a list of numbers (None = no value) return "max" / "min" / "" for every item.
+
+    The highest value is marked "max", the lowest "min". Nothing is marked when fewer than two
+    values exist or all values are equal.
+    """
+    valid = [v for v in values if v is not None]
+    if len(valid) < 2 or max(valid) == min(valid):
+        return [""] * len(values)
+    hi, lo = max(valid), min(valid)
+    return ["max" if v == hi else "min" if v == lo else "" for v in values]
+
+
+def _lamp_state(seen: float | None, now: float) -> str:
+    """Lamp state from the time (monotonic) when the value was last received."""
+    if seen is None:
+        return "idle"
+    age = now - seen
+    if age <= config.INDICATOR_FLASH_S:
+        return "active"
+    if age >= config.INDICATOR_STALE_TIMEOUT_S:
+        return "stale"
+    return "idle"
+
+
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle(f"CAN Battery Monitor v{config.VERSION}")
+        self._settings = QSettings("DeyeCan", "CANBatteryMonitor")
+        saved_language = str(self._settings.value("language", config.DEFAULT_LANGUAGE))
+        set_language(saved_language)
+
+        self.setWindowIcon(make_icon())
         self.resize(*styles.WINDOW_SIZE)
 
         self._adapter = CanAdapter(self)
-        self._store = BatteryStore()
+        self._protocol_key = config.DEFAULT_PROTOCOL
+        self._store = create_store(self._protocol_key)
+        self._recorder = recorder.Recorder()
         self._selected: int | None = None
         self._rx_count = 0
         self._tx_count = 0
         self._warned_high_address = False
+        self._status: tuple[str, str | None] = ("disconnected", None)
+        self._cell_count = config.CELL_COUNT_DEFAULT
+        self._temp_count = config.TEMP_COUNT_DEFAULT
+        self._cell_rows: list[ValueRow] = []
+        self._temp_rows: list[ValueRow] = []
+        self._log_lines: deque[str] = deque(maxlen=config.LOG_FILE_BUFFER_LINES)
         self._formats = self._make_formats()
 
         self._build_ui()
         self._connect_signals()
 
         self._refresh_ports()
-        self._set_status("disconnected")
+        self._bitrate_combo.setCurrentIndex(max(0, self._bitrate_combo.findData(
+            protocol_settings(self._protocol_key)["can_bitrate_kbps"])))
+        self._rebuild_cells()
+        self._rebuild_temps()
+        self._apply_protocol_ui()
+        self._retranslate()
         self._refresh_counter()
         self._refresh_values()
-        self._log(SYS, "Waiting for data... (оберіть COM-порт і натисніть Connect)")
+        self._refresh_indicators()
+        self._log(SYS, tr("msg_waiting"))
 
     # ====================================================================
-    # Побудова інтерфейсу
+    # User interface
     # ====================================================================
     @staticmethod
     def _make_formats() -> dict:
+        """Text formats (colors) of the log line kinds."""
         formats = {}
         for kind, color in _LOG_COLORS.items():
             fmt = QTextCharFormat()
@@ -151,125 +244,182 @@ class MainWindow(QMainWindow):
         self._splitter.setSizes([total - styles.LOG_INITIAL_HEIGHT, styles.LOG_INITIAL_HEIGHT])
 
     def _build_top(self) -> QWidget:
-        widget = QWidget()
-        layout = QVBoxLayout(widget)
-        layout.setContentsMargins(0, 0, 0, styles.GAP_GROUP)
+        """Upper part (scrollable, so 32 cells and 10 sensors always fit)."""
+        content = QWidget()
+        content.setObjectName("topContent")
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(0, 0, 6, styles.GAP_GROUP)
         layout.setSpacing(styles.GAP_GROUP)
 
-        # --- заголовок і статус ---
+        # --- title and language ---
         title_row = QHBoxLayout()
-        title = QLabel("CAN Battery Monitor")
-        title.setObjectName("title")
-        self._status_dot = QLabel("\u25CF")
-        self._status_text = QLabel()
-        self._status_text.setObjectName("statusText")
-        title_row.addWidget(title)
+        self._title = QLabel()
+        self._title.setObjectName("title")
+        self._lang_combo = ChevronComboBox()
+        self._lang_combo.setObjectName("inputCombo")
+        self._lang_combo.setFixedHeight(styles.SMALL_CONTROL_HEIGHT)
+        self._lang_combo.setMinimumWidth(130)
+        for code, name in available_languages().items():
+            self._lang_combo.addItem(name, code)
+        self._lang_combo.setCurrentIndex(max(0, self._lang_combo.findData(get_language())))
+        title_row.addWidget(self._title)
         title_row.addStretch(1)
-        title_row.addWidget(self._status_dot)
-        title_row.addWidget(self._status_text)
+        title_row.addWidget(self._lang_combo)
         layout.addLayout(title_row)
 
-        # --- підключення і лічильник ---
+        # --- connection: port, protocol, speed; packet counter ---
         conn_row = QHBoxLayout()
-        left = QVBoxLayout()
-        left.setSpacing(4)
-        caption = QLabel("COM PORT")
-        caption.setObjectName("caption")
-        controls = QHBoxLayout()
-        controls.setSpacing(styles.GAP_GROUP)
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(styles.GAP_GROUP)
+        grid.setVerticalSpacing(4)
+
+        port_caption_row = QHBoxLayout()
+        port_caption_row.setSpacing(6)
+        self._port_caption = QLabel()
+        self._port_caption.setObjectName("caption")
+        self._status_dot = QLabel("●")
+        self._status_text = QLabel()
+        self._status_text.setObjectName("statusText")
+        port_caption_row.addWidget(self._port_caption)
+        port_caption_row.addSpacing(8)
+        port_caption_row.addWidget(self._status_dot)
+        port_caption_row.addWidget(self._status_text)
+        port_caption_row.addStretch(1)
+        grid.addLayout(port_caption_row, 0, 0, 1, 2)
+
         self._port_combo = ChevronComboBox()
         self._port_combo.setObjectName("inputCombo")
         self._port_combo.setFixedHeight(styles.CONTROL_HEIGHT)
         self._port_combo.setMinimumWidth(210)
-        self._connect_btn = QPushButton("Connect")
+        self._connect_btn = QPushButton()
         self._connect_btn.setObjectName("primary")
         self._connect_btn.setFixedHeight(styles.CONTROL_HEIGHT)
-        self._connect_btn.setMinimumWidth(92)
-        controls.addWidget(self._port_combo)
-        controls.addWidget(self._connect_btn)
-        left.addWidget(caption)
-        left.addLayout(controls)
+        self._connect_btn.setMinimumWidth(120)
+        grid.addWidget(self._port_combo, 1, 0)
+        grid.addWidget(self._connect_btn, 1, 1)
+
+        self._protocol_caption = QLabel()
+        self._protocol_caption.setObjectName("caption")
+        self._bitrate_caption = QLabel()
+        self._bitrate_caption.setObjectName("caption")
+        grid.addWidget(self._protocol_caption, 2, 0)
+        grid.addWidget(self._bitrate_caption, 2, 1)
+
+        self._protocol_combo = ChevronComboBox()
+        self._protocol_combo.setObjectName("inputCombo")
+        self._protocol_combo.setFixedHeight(styles.CONTROL_HEIGHT)
+        self._protocol_combo.setMinimumWidth(210)
+        for key, settings in config.PROTOCOLS.items():
+            self._protocol_combo.addItem(settings["name"], key)
+        self._protocol_combo.setCurrentIndex(self._protocol_combo.findData(self._protocol_key))
+        self._bitrate_combo = ChevronComboBox()
+        self._bitrate_combo.setObjectName("inputCombo")
+        self._bitrate_combo.setFixedHeight(styles.CONTROL_HEIGHT)
+        self._bitrate_combo.setMinimumWidth(120)
+        for kbps in config.CAN_BITRATES_KBPS:
+            self._bitrate_combo.addItem("", kbps)      # texts are set in _retranslate()
+        grid.addWidget(self._protocol_combo, 3, 0)
+        grid.addWidget(self._bitrate_combo, 3, 1)
 
         right = QVBoxLayout()
         right.setSpacing(2)
-        counter_caption = QLabel("PACKETS RX + TX")
-        counter_caption.setObjectName("caption")
-        counter_caption.setAlignment(Qt.AlignmentFlag.AlignRight)
+        self._counter_caption = QLabel()
+        self._counter_caption.setObjectName("caption")
+        self._counter_caption.setAlignment(Qt.AlignmentFlag.AlignRight)
         self._counter = QLabel("0000")
         self._counter.setObjectName("counter")
         self._counter.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self._counter.setMinimumWidth(130)
-        right.addWidget(counter_caption)
+        right.addWidget(self._counter_caption)
         right.addWidget(self._counter)
         right.addStretch(1)
 
-        conn_row.addLayout(left)
+        conn_row.addLayout(grid)
         conn_row.addStretch(1)
         conn_row.addLayout(right)
         layout.addLayout(conn_row)
         layout.addWidget(_divider())
 
-        # --- вибір акумулятора ---
+        # --- battery selector, pack line and cell count ---
         header = QHBoxLayout()
         header.setSpacing(styles.GAP_GROUP)
-        cells_title = QLabel("Battery cells")
-        cells_title.setObjectName("section")
-        self._pack_info = QLabel("Pack ---")
+        self._cells_title = QLabel()
+        self._cells_title.setObjectName("section")
+        self._cells_count_combo = self._make_count_combo(config.CELL_COUNT_MAX, self._cell_count)
+        self._pack_lamp = Lamp()
+        self._pack_info = QLabel()
         self._pack_info.setObjectName("packInfo")
         self._battery_combo = ChevronComboBox(chevron_color=styles.TEXT)
         self._battery_combo.setObjectName("blueCombo")
         self._battery_combo.setFixedHeight(styles.CONTROL_HEIGHT)
-        self._battery_combo.setMinimumWidth(150)
-        self._battery_combo.setPlaceholderText("No batteries")
+        self._battery_combo.setMinimumWidth(200)
         self._battery_combo.setEnabled(False)
-        header.addWidget(cells_title)
+        header.addWidget(self._cells_title)
+        header.addWidget(self._cells_count_combo)
         header.addStretch(1)
+        header.addWidget(self._pack_lamp, 0, Qt.AlignmentFlag.AlignVCenter)
         header.addWidget(self._pack_info)
         header.addWidget(self._battery_combo)
         layout.addLayout(header)
 
-        # --- 16 комірок: два стовпчики, лівий 1..8, правий 9..16 ---
-        per_column = config.CELL_COUNT // 2
-        cells_grid = QGridLayout()
-        cells_grid.setHorizontalSpacing(styles.COL_GAP)
-        cells_grid.setVerticalSpacing(styles.ROW_GAP)
-        self._cell_rows: list[ValueRow] = []
-        for i in range(config.CELL_COUNT):
-            row = ValueRow(f"Cell {i + 1}")
-            self._cell_rows.append(row)
-            cells_grid.addWidget(row, i % per_column, i // per_column)
-        cells_grid.setColumnStretch(0, 1)
-        cells_grid.setColumnStretch(1, 1)
-        layout.addLayout(cells_grid)
+        self._details_label = QLabel()
+        self._details_label.setObjectName("packDetails")
+        self._details_label.setWordWrap(True)
+        self._details_label.setVisible(False)
+        layout.addWidget(self._details_label)
 
-        # --- температурні датчики: два стовпчики ---
-        temp_title = QLabel("Temperature sensors")
-        temp_title.setObjectName("section")
-        layout.addWidget(temp_title)
-        temp_grid = QGridLayout()
-        temp_grid.setHorizontalSpacing(styles.COL_GAP)
-        temp_grid.setVerticalSpacing(styles.ROW_GAP)
-        self._temp_rows: list[ValueRow] = []
-        for i in range(config.TEMP_COUNT):
-            row = ValueRow(f"Temp {i + 1}")
-            self._temp_rows.append(row)
-            temp_grid.addWidget(row, i // 2, i % 2)
-        temp_grid.setColumnStretch(0, 1)
-        temp_grid.setColumnStretch(1, 1)
-        layout.addLayout(temp_grid)
+        # --- cells (rebuilt when the count changes) ---
+        self._cells_grid = QGridLayout()
+        self._cells_grid.setHorizontalSpacing(styles.COL_GAP)
+        self._cells_grid.setVerticalSpacing(styles.ROW_GAP)
+        layout.addLayout(self._cells_grid)
 
-        # --- кнопки команд ---
+        # --- temperature sensors and their count ---
+        temp_header = QHBoxLayout()
+        temp_header.setSpacing(styles.GAP_GROUP)
+        self._temps_title = QLabel()
+        self._temps_title.setObjectName("section")
+        self._temps_count_combo = self._make_count_combo(config.TEMP_COUNT_MAX, self._temp_count)
+        temp_header.addWidget(self._temps_title)
+        temp_header.addWidget(self._temps_count_combo)
+        temp_header.addStretch(1)
+        layout.addLayout(temp_header)
+        self._temps_grid = QGridLayout()
+        self._temps_grid.setHorizontalSpacing(styles.COL_GAP)
+        self._temps_grid.setVerticalSpacing(styles.ROW_GAP)
+        layout.addLayout(self._temps_grid)
+
+        # --- command buttons ---
         buttons = QHBoxLayout()
         buttons.setSpacing(styles.COL_GAP)
-        self._reset_btn = QPushButton("Send Reset")
+        self._reset_btn = QPushButton()
         self._reset_btn.setObjectName("primary")
-        self._info_btn = QPushButton("Request Info")
+        self._info_btn = QPushButton()
         for button in (self._reset_btn, self._info_btn):
             button.setFixedHeight(styles.CONTROL_HEIGHT)
             buttons.addWidget(button, 1)
         layout.addLayout(buttons)
         layout.addStretch(1)
-        return widget
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setWidget(content)
+        return scroll
+
+    @staticmethod
+    def _make_count_combo(maximum: int, current: int) -> ChevronComboBox:
+        """Small drop-down with the numbers 1..maximum."""
+        combo = ChevronComboBox()
+        combo.setObjectName("inputCombo")
+        combo.setFixedHeight(styles.SMALL_CONTROL_HEIGHT)
+        combo.setMinimumWidth(72)
+        for n in range(1, maximum + 1):
+            combo.addItem(str(n), n)
+        combo.setCurrentIndex(combo.findData(current))
+        combo.setMaxVisibleItems(12)
+        return combo
 
     def _build_log(self) -> QWidget:
         widget = QWidget()
@@ -280,23 +430,31 @@ class MainWindow(QMainWindow):
 
         header = QHBoxLayout()
         header.setSpacing(6)
-        log_title = QLabel("Communication log")
-        log_title.setObjectName("section")
-        self._raw_chip = QPushButton("Raw hex")
-        self._scroll_chip = QPushButton("Auto-scroll")
-        self._clear_chip = QPushButton("Clear")
+        self._log_title = QLabel()
+        self._log_title.setObjectName("section")
+        # green "save" buttons first, then the log display switches
+        self._save_cells_chip = QPushButton()
+        self._record_chip = QPushButton()
+        self._save_log_chip = QPushButton()
+        self._raw_chip = QPushButton()
+        self._scroll_chip = QPushButton()
+        self._clear_chip = QPushButton()
+        for chip in (self._save_cells_chip, self._record_chip, self._save_log_chip):
+            chip.setObjectName("chipGreen")
+            chip.setProperty("recording", False)
         for chip in (self._raw_chip, self._scroll_chip, self._clear_chip):
             chip.setObjectName("chip")
+        for chip in (self._save_cells_chip, self._record_chip, self._save_log_chip,
+                     self._raw_chip, self._scroll_chip, self._clear_chip):
             chip.setCursor(Qt.CursorShape.PointingHandCursor)
         self._raw_chip.setCheckable(True)
-        self._raw_chip.setToolTip("Показувати сирі байти, що йдуть через COM-порт (для діагностики протоколу)")
         self._scroll_chip.setCheckable(True)
         self._scroll_chip.setChecked(True)
-        header.addWidget(log_title)
+        header.addWidget(self._log_title)
         header.addStretch(1)
-        header.addWidget(self._raw_chip)
-        header.addWidget(self._scroll_chip)
-        header.addWidget(self._clear_chip)
+        for chip in (self._save_cells_chip, self._record_chip, self._save_log_chip,
+                     self._raw_chip, self._scroll_chip, self._clear_chip):
+            header.addWidget(chip)
         layout.addLayout(header)
 
         self._console = QPlainTextEdit()
@@ -312,11 +470,8 @@ class MainWindow(QMainWindow):
         send_row = QHBoxLayout()
         send_row.setSpacing(6)
         self._cmd_input = QLineEdit()
-        self._cmd_input.setPlaceholderText(
-            "Кадр у форматі журналу: 0x501FF80x;8;0x00;0x0B;0xB8;0x01;0x00;0x00;0x00;0x00;"
-        )
         self._cmd_input.setFixedHeight(styles.CONTROL_HEIGHT - 4)
-        self._cmd_send = QPushButton("Send")
+        self._cmd_send = QPushButton()
         self._cmd_send.setFixedHeight(styles.CONTROL_HEIGHT - 4)
         send_row.addWidget(self._cmd_input, 1)
         send_row.addWidget(self._cmd_send)
@@ -324,8 +479,12 @@ class MainWindow(QMainWindow):
         return widget
 
     def _connect_signals(self) -> None:
+        self._lang_combo.currentIndexChanged.connect(self._on_language_changed)
         self._connect_btn.clicked.connect(self._on_connect_clicked)
         self._port_combo.about_to_show.connect(self._refresh_ports)
+        self._protocol_combo.currentIndexChanged.connect(self._on_protocol_changed)
+        self._cells_count_combo.currentIndexChanged.connect(self._on_cell_count_changed)
+        self._temps_count_combo.currentIndexChanged.connect(self._on_temp_count_changed)
         self._battery_combo.currentIndexChanged.connect(self._on_battery_changed)
         self._reset_btn.clicked.connect(
             lambda: self._send_text(config.CMD_RESET_TEXT, notify=True))
@@ -333,9 +492,12 @@ class MainWindow(QMainWindow):
             lambda: self._send_text(config.CMD_REQUEST_INFO_TEXT, notify=True))
         self._cmd_send.clicked.connect(self._on_manual_send)
         self._cmd_input.returnPressed.connect(self._on_manual_send)
-        self._clear_chip.clicked.connect(self._console.clear)
+        self._clear_chip.clicked.connect(self._clear_log)
         self._scroll_chip.toggled.connect(self._on_autoscroll_toggled)
         self._raw_chip.toggled.connect(self._adapter.set_raw_debug)
+        self._save_cells_chip.clicked.connect(self._on_save_cells)
+        self._record_chip.clicked.connect(self._on_toggle_record)
+        self._save_log_chip.clicked.connect(self._on_save_log)
         self._console.customContextMenuRequested.connect(self._show_console_menu)
 
         self._adapter.frames_received.connect(self._on_frames)
@@ -344,13 +506,143 @@ class MainWindow(QMainWindow):
         self._adapter.raw_received.connect(lambda data: self._log_raw("RAW <-", data))
         self._adapter.raw_sent.connect(lambda data: self._log_raw("RAW ->", data))
 
+        # once per second: battery "offline" labels
         self._online_timer = QTimer(self)
         self._online_timer.setInterval(1000)
         self._online_timer.timeout.connect(self._refresh_online_labels)
         self._online_timer.start()
+        # activity lamps
+        self._lamp_timer = QTimer(self)
+        self._lamp_timer.setInterval(config.INDICATOR_REFRESH_MS)
+        self._lamp_timer.timeout.connect(self._refresh_indicators)
+        self._lamp_timer.start()
+        # recording of the values to a file
+        self._record_timer = QTimer(self)
+        self._record_timer.setInterval(int(config.RECORD_INTERVAL_S * 1000))
+        self._record_timer.timeout.connect(self._on_record_tick)
 
     # ====================================================================
-    # Журнал
+    # Language
+    # ====================================================================
+    def _on_language_changed(self, index: int) -> None:
+        code = self._lang_combo.itemData(index)
+        if not code:
+            return
+        set_language(code)
+        try:
+            self._settings.setValue("language", code)
+        except Exception:
+            pass     # the choice is simply not remembered
+        self._retranslate()
+
+    def _retranslate(self) -> None:
+        """Apply the current language to every text of the window."""
+        self.setWindowTitle(f"{tr('app_title')} v{config.VERSION}")
+        self._title.setText(tr("app_title"))
+        self._lang_combo.setToolTip(tr("language_tip"))
+        self._port_caption.setText(tr("com_port"))
+        self._protocol_caption.setText(tr("can_protocol"))
+        self._bitrate_caption.setText(tr("can_bitrate"))
+        self._bitrate_combo.setToolTip(tr("bitrate_tip"))
+        for i in range(self._bitrate_combo.count()):
+            self._bitrate_combo.setItemText(
+                i, tr("bitrate_item", kbps=self._bitrate_combo.itemData(i)))
+        self._connect_btn.setText(tr("disconnect") if self._adapter.is_open else tr("connect"))
+        self._counter_caption.setText(tr("packets"))
+        self._apply_status()
+
+        self._cells_title.setText(tr("battery_cells"))
+        self._cells_count_combo.setToolTip(tr("cells_count_tip"))
+        self._temps_title.setText(tr("temp_sensors"))
+        self._temps_count_combo.setToolTip(tr("temps_count_tip"))
+        self._battery_combo.setPlaceholderText(tr("no_batteries"))
+        for i, row in enumerate(self._cell_rows):
+            row.set_name(tr("cell", n=i + 1))
+        for i, row in enumerate(self._temp_rows):
+            row.set_name(tr("temp", n=i + 1))
+        self._refresh_online_labels()
+        self._reset_btn.setText(tr("btn_reset"))
+        self._info_btn.setText(tr("btn_info"))
+
+        self._log_title.setText(tr("log_title"))
+        self._save_cells_chip.setText(tr("chip_save_cells"))
+        self._record_chip.setText(tr("chip_stop_rec") if self._recorder.active
+                                  else tr("chip_start_rec"))
+        self._save_log_chip.setText(tr("chip_save_log"))
+        self._raw_chip.setText(tr("chip_raw"))
+        self._raw_chip.setToolTip(tr("raw_tip"))
+        self._scroll_chip.setText(tr("chip_scroll"))
+        self._clear_chip.setText(tr("chip_clear"))
+        self._cmd_input.setPlaceholderText(tr("cmd_placeholder"))
+        self._cmd_send.setText(tr("btn_send"))
+        self._refresh_values()
+
+    # ====================================================================
+    # Cells and temperatures: counts and rows
+    # ====================================================================
+    def _on_cell_count_changed(self, index: int) -> None:
+        self._cell_count = self._cells_count_combo.itemData(index)
+        self._rebuild_cells()
+        self._refresh_values()
+
+    def _on_temp_count_changed(self, index: int) -> None:
+        self._temp_count = self._temps_count_combo.itemData(index)
+        self._rebuild_temps()
+        self._refresh_values()
+
+    def _rebuild_cells(self) -> None:
+        """Create the cell rows: two columns up to 16 cells, four columns above."""
+        _clear_layout(self._cells_grid)
+        columns = (config.CELL_COLUMNS_SMALL if self._cell_count <= 16
+                   else config.CELL_COLUMNS_LARGE)
+        per_column = math.ceil(self._cell_count / columns)
+        self._cell_rows = []
+        for i in range(self._cell_count):
+            row = ValueRow(tr("cell", n=i + 1))
+            self._cell_rows.append(row)
+            self._cells_grid.addWidget(row, i % per_column, i // per_column)
+        for column in range(config.CELL_COLUMNS_LARGE):
+            self._cells_grid.setColumnStretch(column, 1 if column < columns else 0)
+
+    def _rebuild_temps(self) -> None:
+        """Create the temperature rows in two columns."""
+        _clear_layout(self._temps_grid)
+        self._temp_rows = []
+        for i in range(self._temp_count):
+            row = ValueRow(tr("temp", n=i + 1))
+            self._temp_rows.append(row)
+            self._temps_grid.addWidget(row, i // 2, i % 2)
+        self._temps_grid.setColumnStretch(0, 1)
+        self._temps_grid.setColumnStretch(1, 1)
+
+    # ====================================================================
+    # Protocol selection
+    # ====================================================================
+    def _on_protocol_changed(self, index: int) -> None:
+        key = self._protocol_combo.itemData(index)
+        if key is None or key == self._protocol_key:
+            return
+        self._protocol_key = key
+        self._store = create_store(key)
+        self._selected = None
+        self._battery_combo.blockSignals(True)
+        self._battery_combo.clear()
+        self._battery_combo.blockSignals(False)
+        self._battery_combo.setEnabled(False)
+        # the speed of the protocol becomes the selected speed
+        default = protocol_settings(key)["can_bitrate_kbps"]
+        self._bitrate_combo.setCurrentIndex(max(0, self._bitrate_combo.findData(default)))
+        self._apply_protocol_ui()
+        self._refresh_values()
+
+    def _apply_protocol_ui(self) -> None:
+        """Show the command buttons only for protocols that support them."""
+        supported = protocol_settings(self._protocol_key)["supports_commands"]
+        self._reset_btn.setVisible(supported)
+        self._info_btn.setVisible(supported)
+
+    # ====================================================================
+    # Log
     # ====================================================================
     def _log(self, kind: int, text: str) -> None:
         self._log_many([(kind, text)])
@@ -366,6 +658,7 @@ class MainWindow(QMainWindow):
             if doc.characterCount() > 1:
                 cursor.insertBlock()
             cursor.insertText(text, self._formats[kind])
+            self._log_lines.append(text)
         cursor.endEditBlock()
         if self._scroll_chip.isChecked():
             bar = self._console.verticalScrollBar()
@@ -380,6 +673,11 @@ class MainWindow(QMainWindow):
             items.append((SYS, f"{prefix} {chunk.hex(' ').upper()}"))
         self._log_many(items)
 
+    def _clear_log(self) -> None:
+        """Clear the log on the screen and the copy kept for "Save log to file"."""
+        self._console.clear()
+        self._log_lines.clear()
+
     def _on_autoscroll_toggled(self, checked: bool) -> None:
         if checked:
             bar = self._console.verticalScrollBar()
@@ -390,14 +688,14 @@ class MainWindow(QMainWindow):
         cursor = self._console.cursorForPosition(pos)
         line_text = cursor.block().text()
         menu.addSeparator()
-        copy_line = menu.addAction("Copy line")
+        copy_line = menu.addAction(tr("ctx_copy_line"))
         copy_line.setEnabled(bool(line_text))
         copy_line.triggered.connect(lambda: QApplication.clipboard().setText(line_text))
-        menu.addAction("Clear log", self._console.clear)
+        menu.addAction(tr("ctx_clear_log"), self._clear_log)
         menu.exec(self._console.mapToGlobal(pos))
 
     # ====================================================================
-    # Підключення
+    # Connection
     # ====================================================================
     def _refresh_ports(self) -> None:
         if self._adapter.is_open:
@@ -415,6 +713,13 @@ class MainWindow(QMainWindow):
         self._port_combo.setCurrentIndex(index if index >= 0 else 0)
         self._port_combo.blockSignals(False)
 
+    def _set_connection_controls(self, connected: bool) -> None:
+        """Lock (gray out) the port, protocol and speed lists while connected."""
+        self._port_combo.setEnabled(not connected)
+        self._protocol_combo.setEnabled(not connected)
+        self._bitrate_combo.setEnabled(not connected)
+        self._connect_btn.setText(tr("disconnect") if connected else tr("connect"))
+
     def _on_connect_clicked(self) -> None:
         if self._adapter.is_open:
             self._disconnect("disconnected")
@@ -422,48 +727,56 @@ class MainWindow(QMainWindow):
 
         key = self._port_combo.currentData()
         if key is None:
-            self._set_status("error", "No port")
-            self._log(ERR, "COM-порт не вибрано")
+            self._set_status("error", "status_no_port")
+            self._log(ERR, tr("msg_no_port"))
             return
         demo = key == DEMO_KEY
+        if demo and self._protocol_key != config.DEMO_PROTOCOL:
+            # DEMO emulates Deye HVMU only
+            self._protocol_combo.setCurrentIndex(
+                self._protocol_combo.findData(config.DEMO_PROTOCOL))
+            self._log(WARN, tr("msg_demo_protocol"))
+        settings = protocol_settings(self._protocol_key)
+        kbps = self._bitrate_combo.currentData()
         try:
-            self._adapter.open(str(key), demo=demo)
+            self._adapter.open(str(key), settings["serial_baudrate"], kbps,
+                               settings["extended_frames"], demo=demo)
         except AdapterError as exc:
             self._set_status("error")
-            self._log(ERR, str(exc))
+            self._log(ERR, tr(exc.key, **exc.params))
             return
 
         self._reset_session_data()
-        self._connect_btn.setText("Disconnect")
-        self._port_combo.setEnabled(False)
+        self._set_connection_controls(True)
         if demo:
             self._set_status("demo")
-            self._log(WARN, "ДЕМО-РЕЖИМ: дані згенеровано емуляцією, це не показники реального пристрою")
+            self._log(WARN, tr("msg_demo"))
         else:
             self._set_status("connected")
             if config.SEND_INIT_ON_CONNECT:
-                self._log(SYS, f"Connected to {key} @ {config.SERIAL_BAUDRATE} baud, "
-                               f"CAN {config.CAN_BITRATE // 1000} kbit/s")
+                self._log(SYS, tr("msg_connected_init", port=key,
+                                  baud=settings["serial_baudrate"], kbps=kbps))
             else:
-                self._log(SYS, f"Connected to {key} @ {config.SERIAL_BAUDRATE} baud 8N1")
+                self._log(SYS, tr("msg_connected", port=key, baud=settings["serial_baudrate"]))
 
     def _disconnect(self, status: str) -> None:
         self._adapter.close()
+        if self._recorder.active:
+            self._stop_recording(auto=True)
         self._reset_session_data()
-        self._connect_btn.setText("Connect")
-        self._port_combo.setEnabled(True)
+        self._set_connection_controls(False)
         self._set_status(status)
         if status == "disconnected":
-            self._log(SYS, "Disconnected")
+            self._log(SYS, tr("msg_disconnected"))
 
-    def _on_link_error(self, message: str) -> None:
+    def _on_link_error(self, key: str, params) -> None:
         if not self._adapter.is_open:
             return
-        self._log(ERR, message)
+        self._log(ERR, tr(key, **(params or {})))
         self._disconnect("error")
 
     def _reset_session_data(self) -> None:
-        """Список виявлених акумуляторів і значення скидаються при кожному (від)підключенні."""
+        """The list of detected batteries and the values are reset at every (dis)connect."""
         self._store.clear()
         self._selected = None
         self._rx_count = 0
@@ -476,28 +789,34 @@ class MainWindow(QMainWindow):
         self._refresh_counter()
         self._refresh_values()
 
-    def _set_status(self, state: str, text: str | None = None) -> None:
-        mapping = {
-            "connected": (styles.GREEN, "Connected"),
-            "disconnected": (styles.AMBER, "Disconnected"),
-            "demo": (styles.AMBER, "Demo (emulation)"),
-            "error": (styles.RED, "Error"),
+    def _set_status(self, state: str, text_key: str | None = None) -> None:
+        """state: connected / disconnected / demo / error; text_key overrides the default text."""
+        self._status = (state, text_key)
+        self._apply_status()
+
+    def _apply_status(self) -> None:
+        state, text_key = self._status
+        colors = {
+            "connected": styles.GREEN,
+            "disconnected": styles.AMBER,
+            "demo": styles.AMBER,
+            "error": styles.RED,
         }
-        color, default_text = mapping[state]
-        self._status_dot.setStyleSheet(f"color: {color}; background: transparent;")
-        self._status_text.setText(text or default_text)
+        self._status_dot.setStyleSheet(f"color: {colors[state]}; background: transparent;")
+        self._status_text.setText(tr(text_key or f"status_{state}"))
 
     # ====================================================================
-    # Приймання кадрів
+    # Receiving frames
     # ====================================================================
     def _on_rejected(self, chunks: list) -> None:
-        """Байти, які не вдалося розпізнати як кадр: не розшифровуються, але видно в журналі."""
+        """Bytes that are not a frame: not decoded, but visible in the log."""
         if not self._adapter.is_open:
             return
+        suffix = tr("msg_rejected")
         items = []
         for chunk in chunks:
             for i in range(0, len(chunk), 20):
-                items.append((SYS, f"RX? {chunk[i:i + 20].hex(' ').upper()}   [не розпізнано, пропущено]"))
+                items.append((SYS, f"RX? {chunk[i:i + 20].hex(' ').upper()}   {suffix}"))
         self._log_many(items)
 
     def _on_frames(self, frames: list) -> None:
@@ -513,18 +832,18 @@ class MainWindow(QMainWindow):
             effect = self._store.process(frame)
 
             if effect.alarm:
-                log_items.append((WARN, effect.alarm))
+                key, params = effect.alarm
+                log_items.append((WARN, tr(key, **params)))
             if effect.battery is None:
                 continue
             if effect.is_new:
                 list_changed = True
                 self._add_battery_item(effect.battery)
-                log_items.append((SYS, f"Виявлено акумулятор №{effect.battery}"))
-                if effect.battery >= 10 and not self._warned_high_address:
+                log_items.append((SYS, tr("msg_battery_found", n=effect.battery)))
+                if (self._protocol_key == "deye_hvmu" and effect.battery >= 10
+                        and not self._warned_high_address):
                     self._warned_high_address = True
-                    log_items.append((WARN,
-                        "Адреси >= 10 читаються як hex (0x0A = 10). Чи це hex, чи BCD, "
-                        "не підтверджено [НЕВІДОМО]"))
+                    log_items.append((WARN, tr("msg_high_address")))
             if effect.battery == self._selected:
                 selected_touched = True
 
@@ -535,6 +854,12 @@ class MainWindow(QMainWindow):
         if selected_touched or (list_changed and self._selected is not None):
             self._refresh_values()
 
+    def _battery_label(self, number: int) -> str:
+        label = tr("battery_item", n=number)
+        if not self._store.is_online(number):
+            label += f" ({tr('offline')})"
+        return label
+
     def _add_battery_item(self, number: int) -> None:
         combo = self._battery_combo
         keep = self._selected
@@ -544,7 +869,7 @@ class MainWindow(QMainWindow):
                 position = i
                 break
         combo.blockSignals(True)
-        combo.insertItem(position, f"Battery №{number}", number)
+        combo.insertItem(position, self._battery_label(number), number)
         if keep is None:
             combo.setCurrentIndex(position if combo.count() == 1 else 0)
             self._selected = combo.currentData()
@@ -563,45 +888,151 @@ class MainWindow(QMainWindow):
     def _refresh_online_labels(self) -> None:
         combo = self._battery_combo
         for i in range(combo.count()):
-            number = combo.itemData(i)
-            label = f"Battery №{number}"
-            if not self._store.is_online(number):
-                label += " (offline)"
+            label = self._battery_label(combo.itemData(i))
             if combo.itemText(i) != label:
                 combo.setItemText(i, label)
 
     # ====================================================================
-    # Відображення значень
+    # Showing the values
     # ====================================================================
     def _refresh_counter(self) -> None:
-        self._counter.setText(f"{self._rx_count + self._tx_count:04d}")
+        """RX + TX counter: counts up to PACKET_COUNTER_MAX, then starts again from 0."""
+        total = (self._rx_count + self._tx_count) % (config.PACKET_COUNTER_MAX + 1)
+        self._counter.setText(f"{total:04d}")
 
     def _refresh_values(self) -> None:
         data = self._store.get(self._selected) if self._selected is not None else None
 
+        # cells: the highest value is red, the lowest is blue
+        cells = [data.cells_mv[i] if data else None for i in range(len(self._cell_rows))]
+        extremes = _extreme_states(cells)
+        for row, mv, extreme in zip(self._cell_rows, cells, extremes):
+            if mv is None:
+                row.set_value(NO_VALUE)
+                continue
+            suspicious = not (config.CELL_SUSPICIOUS_MIN_MV <= mv <= config.CELL_SUSPICIOUS_MAX_MV)
+            # highest/lowest colors take priority over the "suspicious" color
+            row.set_value(f"{mv / 1000:.3f} V", extreme or ("warn" if suspicious else ""))
+
+        # temperatures: the same rule
+        temps = [data.temps_c[i] if data else None for i in range(len(self._temp_rows))]
+        extremes = _extreme_states(temps)
+        for row, temp, extreme in zip(self._temp_rows, temps, extremes):
+            row.set_value(NO_VALUE if temp is None else f"{temp} °C", extreme)
+
+        # pack line (Pack, delta, and for Pylontech current, SOC, SOH ...)
+        summary = data.summary if data else {}
+        parts = [f"{tr('pack')} {summary.get('pack', NO_VALUE)}"]
+        for key in _SUMMARY_ORDER[1:]:
+            if key in summary:
+                parts.append(f"{tr(key)} {summary[key]}")
+        self._pack_info.setText("  ·  ".join(parts))
+
+        # extra details line (limits, flags, vendor ...), hidden when empty
+        details = data.details if data else {}
+        texts = [f"{tr(key)}: {details[key]}" for key in _DETAILS_ORDER if key in details]
+        self._details_label.setText("   ·   ".join(texts))
+        self._details_label.setVisible(bool(texts))
+
+    def _refresh_indicators(self) -> None:
+        """Redraw the lamps: green flash on a new value, orange when the value is stale."""
+        now = time.monotonic()
+        data = self._store.get(self._selected) if self._selected is not None else None
+        self._pack_lamp.set_state(_lamp_state(data.pack_seen if data else None, now))
         for i, row in enumerate(self._cell_rows):
-            mv = data.cells_mv[i] if data else None
-            if mv is None or mv == 0:
-                row.set_value("---")
-            else:
-                suspicious = not (config.CELL_SUSPICIOUS_MIN_MV <= mv <= config.CELL_SUSPICIOUS_MAX_MV)
-                row.set_value(f"{mv / 1000:.3f} V", warn=suspicious)
-
+            row.set_lamp(_lamp_state(data.cells_seen[i] if data else None, now))
         for i, row in enumerate(self._temp_rows):
-            temp = data.temp_c(i) if data else None
-            row.set_value("---" if temp is None else f"{temp} \u00B0C")
-
-        parts = []
-        if data and data.pack_dv is not None:
-            parts.append(f"Pack {data.pack_dv / 10:.1f} V")
-        else:
-            parts.append("Pack ---")
-        if data and data.delta_mv is not None:
-            parts.append(f"\u0394 {data.delta_mv} mV")
-        self._pack_info.setText("  \u00B7  ".join(parts))
+            row.set_lamp(_lamp_state(data.temps_seen[i] if data else None, now))
 
     # ====================================================================
-    # Передавання
+    # Saving data
+    # ====================================================================
+    def _protocol_name(self) -> str:
+        return protocol_settings(self._protocol_key)["name"]
+
+    def _notify_saved(self, path) -> None:
+        """Pop-up with the full path of a saved file (closes with OK or the window close button)."""
+        QMessageBox.information(self, tr("title_saved"), tr("msg_saved", path=str(path)))
+
+    def _notify_save_error(self, exc: Exception) -> None:
+        QMessageBox.warning(self, tr("title_save_error"),
+                            tr("msg_save_error", path=str(recorder.app_dir() / config.LOG_DIR_NAME),
+                               error=str(exc)))
+
+    def _on_save_cells(self) -> None:
+        """"Save cell info": all batteries, one file."""
+        if not self._store.numbers():
+            QMessageBox.information(self, tr("title_no_data"), tr("msg_no_cells_data"))
+            return
+        try:
+            path = recorder.save_cell_info(
+                self._store, self._protocol_name(), self._bitrate_combo.currentData(),
+                self._cell_count, self._temp_count)
+        except OSError as exc:
+            self._notify_save_error(exc)
+            return
+        self._notify_saved(path)
+
+    def _on_save_log(self) -> None:
+        """"Save log to file": the whole communication log as a .log text file."""
+        try:
+            path = recorder.save_log(self._log_lines)
+        except OSError as exc:
+            self._notify_save_error(exc)
+            return
+        self._notify_saved(path)
+
+    def _on_toggle_record(self) -> None:
+        """"Start save info" / "Stop save info"."""
+        if self._recorder.active:
+            self._stop_recording(auto=False)
+            return
+        if not self._adapter.is_open:
+            QMessageBox.information(self, tr("title_not_connected"),
+                                    tr("msg_rec_need_connection"))
+            return
+        try:
+            path = self._recorder.start(
+                self._protocol_name(), self._bitrate_combo.currentData(),
+                self._cell_count, self._temp_count, self._store)
+        except OSError as exc:
+            self._notify_save_error(exc)
+            return
+        self._record_timer.start()
+        self._set_recording_ui(True)
+        self._log(SYS, tr("msg_rec_started", sec=config.RECORD_INTERVAL_S, path=str(path)))
+
+    def _stop_recording(self, auto: bool) -> None:
+        """Stop the recording, close the file and tell the user where it is."""
+        self._record_timer.stop()
+        path = self._recorder.stop()
+        self._set_recording_ui(False)
+        if auto:
+            self._log(WARN, tr("msg_rec_auto_stop"))
+        if path is not None:
+            self._notify_saved(path)
+
+    def _on_record_tick(self) -> None:
+        try:
+            self._recorder.sample(self._store)
+        except OSError as exc:
+            self._record_timer.stop()
+            self._recorder.stop()
+            self._set_recording_ui(False)
+            self._notify_save_error(exc)
+
+    def _set_recording_ui(self, recording: bool) -> None:
+        """Red "Stop save info" button while recording; the counts cannot change meanwhile."""
+        self._record_chip.setText(tr("chip_stop_rec") if recording else tr("chip_start_rec"))
+        self._record_chip.setProperty("recording", recording)
+        style = self._record_chip.style()
+        style.unpolish(self._record_chip)
+        style.polish(self._record_chip)
+        self._cells_count_combo.setEnabled(not recording)
+        self._temps_count_combo.setEnabled(not recording)
+
+    # ====================================================================
+    # Transmit
     # ====================================================================
     def _on_manual_send(self) -> None:
         text = self._cmd_input.text().strip()
@@ -610,33 +1041,37 @@ class MainWindow(QMainWindow):
         self._send_text(text, notify=False)
 
     def _send_text(self, text: str, notify: bool) -> bool:
+        extended = protocol_settings(self._protocol_key)["extended_frames"]
         try:
-            frame = parse_text_frame(text, extended=config.FRAMES_ARE_EXTENDED)
+            frame = parse_text_frame(text, extended=extended)
         except FrameParseError as exc:
-            self._log(ERR, f"Помилка формату кадру: {exc}")
+            self._log(ERR, tr("msg_frame_error", error=str(exc)))
             return False
 
         if not self._adapter.is_open:
-            message = "COM-порт не підключено. Підключіться і повторіть відправлення."
+            message = tr("msg_not_connected")
             self._log(ERR, message)
             if notify:
-                QMessageBox.warning(self, "Не підключено", message)
+                QMessageBox.warning(self, tr("title_not_connected"), message)
             return False
 
         try:
             self._adapter.send(frame)
         except AdapterError as exc:
-            self._log(ERR, f"TX помилка: {exc}")
+            self._log(ERR, tr("msg_tx_error", error=tr(exc.key, **exc.params)))
             return False
 
         self._tx_count += 1
         self._refresh_counter()
-        suffix = "   [demo: нікуди не надіслано]" if self._adapter.is_demo else ""
+        suffix = ("   " + tr("msg_demo_not_sent")) if self._adapter.is_demo else ""
         self._log(TX, "TX " + format_frame(frame) + suffix)
         return True
 
     # ====================================================================
     def closeEvent(self, event) -> None:
         self._online_timer.stop()
+        self._lamp_timer.stop()
+        self._record_timer.stop()
+        self._recorder.stop()          # the data is already in the file
         self._adapter.close()
         super().closeEvent(event)
