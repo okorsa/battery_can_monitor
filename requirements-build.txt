@@ -1,2 +1,2 @@
-# Only needed to build the .exe (see build_exe.bat)
+# Only needed to build the .exe (see BUILD_EXE.bat)
 pyinstaller>=6.0

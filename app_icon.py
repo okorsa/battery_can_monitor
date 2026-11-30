@@ -1,6 +1,6 @@
 """Application icon: a battery drawn in code (no image files needed at run time).
 
-`python app_icon.py` writes assets/icon.ico, which build_exe.bat uses for the .exe file.
+`python app_icon.py` writes assets/icon.ico, which BUILD_EXE.bat uses for the .exe file.
 """
 from __future__ import annotations
 

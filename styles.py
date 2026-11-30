@@ -51,7 +51,7 @@ CONTROL_HEIGHT = 34        # height of buttons and drop-down lists
 SMALL_CONTROL_HEIGHT = 28  # height of the small count drop-downs
 LOG_INITIAL_HEIGHT = 215   # height of the log block (with header and input row)
 LOG_MIN_HEIGHT = 110
-LED_SIZE = 11              # diameter of the activity lamps, pixels
+LED_SIZE = 6               # diameter of the activity lamps, pixels
 
 
 def led_style(color: str) -> str:

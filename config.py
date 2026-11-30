@@ -5,7 +5,7 @@ Every option below is commented. Edit values here, not in the program code.
 
 # --- Version -------------------------------------------------------------------
 # Program version. Big changes: 0.3 -> 0.4 -> 0.5, small fixes: 0.4.1, 0.4.2 ...
-VERSION = "0.4"
+VERSION = "0.4.1"
 
 # --- Language ------------------------------------------------------------------
 # Language used on the first start ("en" or "uk"). The user's choice made with the
