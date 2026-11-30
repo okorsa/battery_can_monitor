@@ -51,3 +51,7 @@ python main.py
 
 Запустіть `build_exe.bat` на Windows (потрібен Python 3.10+). Результат: `dist\CANBatteryMonitor.exe`,
 іконка береться з `assets\icon.ico` (створюється `python app_icon.py`). Папка `logs` з'являється поруч із exe.
+
+## Photo interface
+<img width="898" height="910" alt="can bus an" src="https://github.com/user-attachments/assets/e82ba9c3-570a-4de4-af3d-08ae9ac6ad22" />
+
