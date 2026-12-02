@@ -38,7 +38,7 @@ SIZE_COUNTER = 20
 SIZE_LOG = 9
 
 # --- Geometry -----------------------------------------------------------------
-WINDOW_SIZE = (1100, 880)
+WINDOW_SIZE = (1100, 1000)
 MARGIN = 12
 GAP_GROUP = 8              # gap between groups of elements
 ROW_GAP = 4                # vertical gap between cell rows
@@ -99,6 +99,7 @@ QLabel#tblValue[state="max"] {{ color: {VALUE_MAX}; }}
 QLabel#tblValue[state="min"] {{ color: {VALUE_MIN}; }}
 QLabel#tblHead {{ color: {TEXT_LABEL}; font-size: {SIZE_CAPTION}pt; }}
 QLabel#tblName {{ color: {TEXT_ROW_NAME}; font-weight: bold; padding-left: 4px; }}
+QLabel#tblName[offline="true"] {{ color: {TEXT_MUTED}; }}
 QScrollBar:horizontal {{ background: {BG_CONSOLE}; height: 10px; margin: 0; }}
 QScrollBar::handle:horizontal {{
     background: {DIVIDER}; border-radius: 4px; min-width: 24px;

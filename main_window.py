@@ -136,8 +136,8 @@ class TableCell(QFrame):
         self.setObjectName("tblCell")
         self.setMinimumWidth(min_width)
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(6, 3, 6, 3)
-        layout.setSpacing(5)
+        layout.setContentsMargins(5, 3, 5, 3)
+        layout.setSpacing(4)
         self._lamp = Lamp()
         self._value = QLabel(NO_VALUE)
         self._value.setObjectName("tblValue")
@@ -159,6 +159,10 @@ class TableCell(QFrame):
             style = self._value.style()
             style.unpolish(self._value)
             style.polish(self._value)
+
+
+# Minimum widths (pixels) of the table columns
+COL_NAME, COL_PACK, COL_DELTA, COL_CELL, COL_TEMP = 104, 50, 52, 54, 52
 
 
 def _number_part(text: str | None) -> str:
@@ -223,7 +227,8 @@ class MainWindow(QMainWindow):
         self._store = create_store(self._protocol_key)
         self._recorder = recorder.Recorder()
         self._selected: int = ALL_KEY          # ALL_KEY or the number of the shown battery
-        self._ov_rows: dict[int, dict] = {}    # widgets of the "All batteries" table by battery
+        self._ov_rows: dict[int, dict] = {}    # widgets of the "All batteries" tables by battery
+        self._ov_names: dict[int, list] = {}   # battery name labels of both tables by battery
         self._rx_count = 0
         self._tx_count = 0
         self._warned_high_address = False
@@ -394,16 +399,8 @@ class MainWindow(QMainWindow):
         self._battery_combo.setObjectName("blueCombo")
         self._battery_combo.setFixedHeight(styles.CONTROL_HEIGHT)
         self._battery_combo.setMinimumWidth(200)
-        # in the "All batteries" view the temperature count is changed here (the usual
-        # "Temperature sensors" header is hidden); it is kept equal to the other one
-        self._all_temps_title = QLabel()
-        self._all_temps_title.setObjectName("section")
-        self._all_temps_combo = self._make_count_combo(config.TEMP_COUNT_MAX, self._temp_count)
         header.addWidget(self._cells_title)
         header.addWidget(self._cells_count_combo)
-        header.addSpacing(14)
-        header.addWidget(self._all_temps_title)
-        header.addWidget(self._all_temps_combo)
         header.addStretch(1)
         header.addWidget(self._pack_lamp, 0, Qt.AlignmentFlag.AlignVCenter)
         header.addWidget(self._pack_info)
@@ -416,19 +413,8 @@ class MainWindow(QMainWindow):
         self._details_label.setVisible(False)
         layout.addWidget(self._details_label)
 
-        # --- "All batteries" table (one row per battery) ---
-        self._ov_content = QWidget()
-        self._ov_content.setObjectName("ovContent")
-        self._ov_grid = QGridLayout(self._ov_content)
-        self._ov_grid.setContentsMargins(0, 0, 0, 0)
-        self._ov_grid.setHorizontalSpacing(3)
-        self._ov_grid.setVerticalSpacing(3)
-        self._overview_scroll = QScrollArea()
-        self._overview_scroll.setObjectName("overview")
-        self._overview_scroll.setWidgetResizable(True)
-        self._overview_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        self._overview_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self._overview_scroll.setWidget(self._ov_content)
+        # --- "All batteries": voltage table (one row per battery) ---
+        self._overview_scroll, self._ov_content, self._ov_grid = self._make_table()
         layout.addWidget(self._overview_scroll)
 
         # --- cells of one battery (rebuilt when the count changes) ---
@@ -451,6 +437,9 @@ class MainWindow(QMainWindow):
         temp_header.addWidget(self._temps_count_combo)
         temp_header.addStretch(1)
         layout.addWidget(self._temps_header_box)
+        # --- "All batteries": temperature table ---
+        self._tov_scroll, self._tov_content, self._tov_grid = self._make_table()
+        layout.addWidget(self._tov_scroll)
         self._temps_box = QWidget()
         self._temps_grid = QGridLayout(self._temps_box)
         self._temps_grid.setContentsMargins(0, 0, 0, 0)
@@ -476,6 +465,23 @@ class MainWindow(QMainWindow):
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         scroll.setWidget(content)
         return scroll
+
+    @staticmethod
+    def _make_table() -> tuple:
+        """Scrollable grid for an "All batteries" table: returns (scroll area, content, grid)."""
+        content = QWidget()
+        content.setObjectName("ovContent")
+        grid = QGridLayout(content)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(3)
+        grid.setVerticalSpacing(3)
+        scroll = QScrollArea()
+        scroll.setObjectName("overview")
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setWidget(content)
+        return scroll, content, grid
 
     @staticmethod
     def _make_count_combo(maximum: int, current: int) -> ChevronComboBox:
@@ -554,7 +560,6 @@ class MainWindow(QMainWindow):
         self._protocol_combo.currentIndexChanged.connect(self._on_protocol_changed)
         self._cells_count_combo.currentIndexChanged.connect(self._on_cell_count_changed)
         self._temps_count_combo.currentIndexChanged.connect(self._on_temp_count_changed)
-        self._all_temps_combo.currentIndexChanged.connect(self._on_all_temp_count_changed)
         self._battery_combo.currentIndexChanged.connect(self._on_battery_changed)
         self._reset_btn.clicked.connect(
             lambda: self._send_text(config.CMD_RESET_TEXT, notify=True))
@@ -625,8 +630,6 @@ class MainWindow(QMainWindow):
         self._cells_count_combo.setToolTip(tr("cells_count_tip"))
         self._temps_title.setText(tr("temp_sensors"))
         self._temps_count_combo.setToolTip(tr("temps_count_tip"))
-        self._all_temps_title.setText(tr("temp_sensors"))
-        self._all_temps_combo.setToolTip(tr("temps_count_tip"))
         for i, row in enumerate(self._cell_rows):
             row.set_name(tr("cell", n=i + 1))
         for i, row in enumerate(self._temp_rows):
@@ -659,19 +662,7 @@ class MainWindow(QMainWindow):
         self._refresh_values()
 
     def _on_temp_count_changed(self, index: int) -> None:
-        self._set_temp_count(self._temps_count_combo.itemData(index))
-
-    def _on_all_temp_count_changed(self, index: int) -> None:
-        self._set_temp_count(self._all_temps_combo.itemData(index))
-
-    def _set_temp_count(self, count: int) -> None:
-        """Set the number of temperature sensors and keep both count lists equal."""
-        self._temp_count = count
-        for combo in (self._temps_count_combo, self._all_temps_combo):
-            if combo.currentData() != count:
-                combo.blockSignals(True)
-                combo.setCurrentIndex(combo.findData(count))
-                combo.blockSignals(False)
+        self._temp_count = self._temps_count_combo.itemData(index)
         self._rebuild_temps()
         self._rebuild_overview()
         self._refresh_values()
@@ -974,14 +965,12 @@ class MainWindow(QMainWindow):
         self._refresh_values()
 
     def _apply_view_mode(self) -> None:
-        """"All batteries": the table; a single battery: the cell and temperature rows."""
+        """"All batteries": two tables (voltages, temperatures); one battery: the usual rows."""
         all_mode = self._selected == ALL_KEY
-        for widget in (self._cells_box, self._temps_header_box, self._temps_box,
-                       self._pack_lamp, self._pack_info):
+        for widget in (self._cells_box, self._temps_box, self._pack_lamp, self._pack_info):
             widget.setVisible(not all_mode)
         self._overview_scroll.setVisible(all_mode)
-        self._all_temps_title.setVisible(all_mode)
-        self._all_temps_combo.setVisible(all_mode)
+        self._tov_scroll.setVisible(all_mode)
         if all_mode:
             self._details_label.setVisible(False)
 
@@ -991,53 +980,81 @@ class MainWindow(QMainWindow):
             label = self._battery_label(combo.itemData(i))
             if combo.itemText(i) != label:
                 combo.setItemText(i, label)
+        for number, labels in self._ov_names.items():
+            offline = not self._store.is_online(number)
+            for label in labels:
+                if bool(label.property("offline")) != offline:
+                    label.setProperty("offline", offline)
+                    style = label.style()
+                    style.unpolish(label)
+                    style.polish(label)
 
     # ====================================================================
     # "All batteries" table
     # ====================================================================
-    def _rebuild_overview(self) -> None:
-        """Create the table: a header row and one row per detected battery.
-
-        Columns: battery, Pack V, Delta mV, Cell1 V ..., Temp1 ... (the counts come from the lists).
-        """
-        _clear_layout(self._ov_grid)
-        self._ov_rows = {}
-        widths = ([72, 78, 74] + [66] * self._cell_count + [58] * self._temp_count)
-        heads = ([tr("tbl_battery"), tr("tbl_pack"), tr("tbl_delta")]
-                 + [tr("tbl_cell", n=i + 1) for i in range(self._cell_count)]
-                 + [tr("tbl_temp", n=i + 1) for i in range(self._temp_count)])
+    def _fill_header(self, grid, heads: list, widths: list) -> None:
+        """Clear a table and create its header row."""
+        _clear_layout(grid)
         for column, (text, width) in enumerate(zip(heads, widths)):
             label = QLabel(text)
             label.setObjectName("tblHead")
             label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            self._ov_grid.addWidget(label, 0, column)
-            self._ov_grid.setColumnMinimumWidth(column, width)
-        self._ov_grid.setColumnStretch(len(heads), 1)
+            grid.addWidget(label, 0, column)
+            grid.setColumnMinimumWidth(column, width)
+        grid.setColumnStretch(len(heads), 1)
+
+    def _rebuild_overview(self) -> None:
+        """Create both tables: a header row and one row per detected battery.
+
+        Voltage table:     battery, Pack V, Delta mV, Cell1 V ... CellN V
+        Temperature table: battery, Temp1 ... TempM
+        (N and M come from the count lists). Rows are named like the battery list items.
+        """
+        self._ov_rows = {}
+        self._ov_names = {}
+        self._fill_header(
+            self._ov_grid,
+            [tr("tbl_battery"), tr("tbl_pack"), tr("tbl_delta")]
+            + [tr("tbl_cell", n=i + 1) for i in range(self._cell_count)],
+            [COL_NAME, COL_PACK, COL_DELTA] + [COL_CELL] * self._cell_count)
+        self._fill_header(
+            self._tov_grid,
+            [tr("tbl_battery")] + [tr("tbl_temp", n=i + 1) for i in range(self._temp_count)],
+            [COL_NAME] + [COL_TEMP] * self._temp_count)
 
         for row, number in enumerate(self._store.numbers(), start=1):
-            name = QLabel(tr("tbl_batt", n=number))
-            name.setObjectName("tblName")
-            pack = TableCell(widths[1])
-            delta = TableCell(widths[2])
-            cells = [TableCell(66) for _ in range(self._cell_count)]
-            temps = [TableCell(58) for _ in range(self._temp_count)]
-            self._ov_grid.addWidget(name, row, 0)
-            for column, cell in enumerate([pack, delta] + cells + temps, start=1):
+            names = []
+            for grid in (self._ov_grid, self._tov_grid):
+                name = QLabel(tr("battery_item", n=number))
+                name.setObjectName("tblName")
+                grid.addWidget(name, row, 0)
+                names.append(name)
+            self._ov_names[number] = names
+
+            pack, delta = TableCell(COL_PACK), TableCell(COL_DELTA)
+            cells = [TableCell(COL_CELL) for _ in range(self._cell_count)]
+            temps = [TableCell(COL_TEMP) for _ in range(self._temp_count)]
+            for column, cell in enumerate([pack, delta] + cells, start=1):
                 self._ov_grid.addWidget(cell, row, column)
+            for column, cell in enumerate(temps, start=1):
+                self._tov_grid.addWidget(cell, row, column)
             self._ov_rows[number] = {"pack": pack, "delta": delta, "cells": cells, "temps": temps}
 
         self._refresh_overview()
+        self._refresh_online_labels()
         # new widgets are hidden until the event loop shows them, so the height is fitted later
         QTimer.singleShot(0, self._fit_overview_height)
 
     def _fit_overview_height(self) -> None:
-        """Make the table area as tall as its rows (+ room for the horizontal scroll bar)."""
-        self._ov_content.layout().activate()
-        bar = self._overview_scroll.horizontalScrollBar().sizeHint().height()
-        self._overview_scroll.setFixedHeight(self._ov_content.sizeHint().height() + bar + 2)
+        """Make each table as tall as its rows (+ room for the horizontal scroll bar)."""
+        for scroll, content in ((self._overview_scroll, self._ov_content),
+                                (self._tov_scroll, self._tov_content)):
+            content.layout().activate()
+            bar = scroll.horizontalScrollBar().sizeHint().height()
+            scroll.setFixedHeight(content.sizeHint().height() + bar + 2)
 
     def _refresh_overview(self) -> None:
-        """Fill the table with the current values; red = highest, blue = lowest in a row."""
+        """Fill the tables with the current values; red = highest, blue = lowest in a row."""
         for number, widgets in self._ov_rows.items():
             data = self._store.get(number)
             summary = data.summary if data else {}
@@ -1210,7 +1227,6 @@ class MainWindow(QMainWindow):
         style.polish(self._record_chip)
         self._cells_count_combo.setEnabled(not recording)
         self._temps_count_combo.setEnabled(not recording)
-        self._all_temps_combo.setEnabled(not recording)
 
     # ====================================================================
     # Transmit
