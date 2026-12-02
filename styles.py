@@ -38,7 +38,7 @@ SIZE_COUNTER = 20
 SIZE_LOG = 9
 
 # --- Geometry -----------------------------------------------------------------
-WINDOW_SIZE = (900, 880)
+WINDOW_SIZE = (1100, 880)
 MARGIN = 12
 GAP_GROUP = 8              # gap between groups of elements
 ROW_GAP = 4                # vertical gap between cell rows
@@ -89,6 +89,23 @@ QLabel#counter {{
 }}
 
 QFrame#divider {{ background: {DIVIDER}; border: none; }}
+
+/* "All batteries" table */
+QWidget#ovContent {{ background: transparent; }}
+QFrame#tblCell {{ background: {BG_PANEL}; border-radius: 4px; }}
+QLabel#tblValue {{ color: {TEXT}; font-weight: bold; }}
+QLabel#tblValue[state="warn"] {{ color: {AMBER}; }}
+QLabel#tblValue[state="max"] {{ color: {VALUE_MAX}; }}
+QLabel#tblValue[state="min"] {{ color: {VALUE_MIN}; }}
+QLabel#tblHead {{ color: {TEXT_LABEL}; font-size: {SIZE_CAPTION}pt; }}
+QLabel#tblName {{ color: {TEXT_ROW_NAME}; font-weight: bold; padding-left: 4px; }}
+QScrollBar:horizontal {{ background: {BG_CONSOLE}; height: 10px; margin: 0; }}
+QScrollBar::handle:horizontal {{
+    background: {DIVIDER}; border-radius: 4px; min-width: 24px;
+}}
+QScrollBar::handle:horizontal:hover {{ background: {TEXT_MUTED}; }}
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{ width: 0px; }}
+QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {{ background: none; }}
 
 QFrame#row {{
     background: {BG_PANEL};

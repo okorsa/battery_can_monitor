@@ -3,7 +3,7 @@ HV Deye can monitor
 
 A Python + PySide6 program for monitoring high-voltage batteries through a USB-CAN adapter:
 cell voltages, temperature sensors, a log of all CAN frames, sending your own frames and
-recording data to CSV files. Version 0.4.1.
+recording data to CSV files. Version 0.5.
 
 Tested with a Deye BOS-GM5.1 battery and a USB-CAN Analyzer (V8.00) adapter.
 Connect the adapter to the last communication port of the battery, in place of the
@@ -18,7 +18,7 @@ The adapter is connected to the battery CAN bus through the Ethernet (RJ45) port
 | 7        | CAN-Hi  |
 | 8        | CAN-Low |
 
-The HVMU board is powered through its own connector:
+Pins 2 and 3 are needed to power the HVMU board when it is connected without the main module (master):
 
 | Pin | Signal |
 |-----|--------|
@@ -56,6 +56,10 @@ The data goes the same way as from a real adapter, so everything works in DEMO, 
   only pack-level data is available: voltage, current, SOC, SOH, temperature, limits, flags;
   there are no cells, so `--` is shown).
   The CAN speed is chosen in a separate list. After connecting, the port, protocol and speed lists are disabled.
+- The battery list has the item **All batteries** (selected by default): one table with a row per battery:
+  `Batt1`, `Batt2` ..., then `Pack V`, `Delta mV`, `Cell1 V` ... `CellN V`, `Temp1` ... `TempM`.
+  Every value has its own activity lamp. If the table is wider than the window, it scrolls
+  horizontally. Select a single battery to see its cells in the usual list.
 - The number of cells (1-32) and temperature sensors (1-10) is chosen in the lists, 16 and 6 by default.
 - Lamps next to cells, temperatures and Pack: gray, a green flash when a value is received,
   orange if there is no new value for more than 10 s (`INDICATOR_STALE_TIMEOUT_S`).

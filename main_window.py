@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
 )
 
 DEMO_KEY = "__demo__"          # data of the DEMO item in the COM port list
+ALL_KEY = 0                    # data of the "All batteries" item (real batteries are 1..99)
 NO_VALUE = "--"                # shown when a value is not available
 
 # Kinds of log lines
@@ -127,6 +128,44 @@ class ValueRow(QFrame):
             style.polish(self._value)
 
 
+class TableCell(QFrame):
+    """Compact table cell of the "All batteries" view: activity lamp and a value."""
+
+    def __init__(self, min_width: int) -> None:
+        super().__init__()
+        self.setObjectName("tblCell")
+        self.setMinimumWidth(min_width)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(6, 3, 6, 3)
+        layout.setSpacing(5)
+        self._lamp = Lamp()
+        self._value = QLabel(NO_VALUE)
+        self._value.setObjectName("tblValue")
+        self._value.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        layout.addWidget(self._lamp, 0, Qt.AlignmentFlag.AlignVCenter)
+        layout.addWidget(self._value, 1)
+        self._state = ""
+
+    def set_lamp(self, state: str) -> None:
+        self._lamp.set_state(state)
+
+    def set_value(self, text: str, state: str = "") -> None:
+        """state: "" (normal), "warn" (suspicious), "max" (highest) or "min" (lowest)."""
+        if self._value.text() != text:
+            self._value.setText(text)
+        if state != self._state:
+            self._state = state
+            self._value.setProperty("state", state)
+            style = self._value.style()
+            style.unpolish(self._value)
+            style.polish(self._value)
+
+
+def _number_part(text: str | None) -> str:
+    """'52.8 V' -> '52.8' (the table headers already show the units); None -> NO_VALUE."""
+    return text.split(" ")[0] if text else NO_VALUE
+
+
 def _divider() -> QFrame:
     line = QFrame()
     line.setObjectName("divider")
@@ -183,7 +222,8 @@ class MainWindow(QMainWindow):
         self._protocol_key = config.DEFAULT_PROTOCOL
         self._store = create_store(self._protocol_key)
         self._recorder = recorder.Recorder()
-        self._selected: int | None = None
+        self._selected: int = ALL_KEY          # ALL_KEY or the number of the shown battery
+        self._ov_rows: dict[int, dict] = {}    # widgets of the "All batteries" table by battery
         self._rx_count = 0
         self._tx_count = 0
         self._warned_high_address = False
@@ -203,6 +243,7 @@ class MainWindow(QMainWindow):
             protocol_settings(self._protocol_key)["can_bitrate_kbps"])))
         self._rebuild_cells()
         self._rebuild_temps()
+        self._reset_battery_combo()
         self._apply_protocol_ui()
         self._retranslate()
         self._refresh_counter()
@@ -353,9 +394,16 @@ class MainWindow(QMainWindow):
         self._battery_combo.setObjectName("blueCombo")
         self._battery_combo.setFixedHeight(styles.CONTROL_HEIGHT)
         self._battery_combo.setMinimumWidth(200)
-        self._battery_combo.setEnabled(False)
+        # in the "All batteries" view the temperature count is changed here (the usual
+        # "Temperature sensors" header is hidden); it is kept equal to the other one
+        self._all_temps_title = QLabel()
+        self._all_temps_title.setObjectName("section")
+        self._all_temps_combo = self._make_count_combo(config.TEMP_COUNT_MAX, self._temp_count)
         header.addWidget(self._cells_title)
         header.addWidget(self._cells_count_combo)
+        header.addSpacing(14)
+        header.addWidget(self._all_temps_title)
+        header.addWidget(self._all_temps_combo)
         header.addStretch(1)
         header.addWidget(self._pack_lamp, 0, Qt.AlignmentFlag.AlignVCenter)
         header.addWidget(self._pack_info)
@@ -368,14 +416,33 @@ class MainWindow(QMainWindow):
         self._details_label.setVisible(False)
         layout.addWidget(self._details_label)
 
-        # --- cells (rebuilt when the count changes) ---
-        self._cells_grid = QGridLayout()
+        # --- "All batteries" table (one row per battery) ---
+        self._ov_content = QWidget()
+        self._ov_content.setObjectName("ovContent")
+        self._ov_grid = QGridLayout(self._ov_content)
+        self._ov_grid.setContentsMargins(0, 0, 0, 0)
+        self._ov_grid.setHorizontalSpacing(3)
+        self._ov_grid.setVerticalSpacing(3)
+        self._overview_scroll = QScrollArea()
+        self._overview_scroll.setObjectName("overview")
+        self._overview_scroll.setWidgetResizable(True)
+        self._overview_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._overview_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._overview_scroll.setWidget(self._ov_content)
+        layout.addWidget(self._overview_scroll)
+
+        # --- cells of one battery (rebuilt when the count changes) ---
+        self._cells_box = QWidget()
+        self._cells_grid = QGridLayout(self._cells_box)
+        self._cells_grid.setContentsMargins(0, 0, 0, 0)
         self._cells_grid.setHorizontalSpacing(styles.COL_GAP)
         self._cells_grid.setVerticalSpacing(styles.ROW_GAP)
-        layout.addLayout(self._cells_grid)
+        layout.addWidget(self._cells_box)
 
-        # --- temperature sensors and their count ---
-        temp_header = QHBoxLayout()
+        # --- temperature sensors of one battery and their count ---
+        self._temps_header_box = QWidget()
+        temp_header = QHBoxLayout(self._temps_header_box)
+        temp_header.setContentsMargins(0, 0, 0, 0)
         temp_header.setSpacing(styles.GAP_GROUP)
         self._temps_title = QLabel()
         self._temps_title.setObjectName("section")
@@ -383,11 +450,13 @@ class MainWindow(QMainWindow):
         temp_header.addWidget(self._temps_title)
         temp_header.addWidget(self._temps_count_combo)
         temp_header.addStretch(1)
-        layout.addLayout(temp_header)
-        self._temps_grid = QGridLayout()
+        layout.addWidget(self._temps_header_box)
+        self._temps_box = QWidget()
+        self._temps_grid = QGridLayout(self._temps_box)
+        self._temps_grid.setContentsMargins(0, 0, 0, 0)
         self._temps_grid.setHorizontalSpacing(styles.COL_GAP)
         self._temps_grid.setVerticalSpacing(styles.ROW_GAP)
-        layout.addLayout(self._temps_grid)
+        layout.addWidget(self._temps_box)
 
         # --- command buttons ---
         buttons = QHBoxLayout()
@@ -485,6 +554,7 @@ class MainWindow(QMainWindow):
         self._protocol_combo.currentIndexChanged.connect(self._on_protocol_changed)
         self._cells_count_combo.currentIndexChanged.connect(self._on_cell_count_changed)
         self._temps_count_combo.currentIndexChanged.connect(self._on_temp_count_changed)
+        self._all_temps_combo.currentIndexChanged.connect(self._on_all_temp_count_changed)
         self._battery_combo.currentIndexChanged.connect(self._on_battery_changed)
         self._reset_btn.clicked.connect(
             lambda: self._send_text(config.CMD_RESET_TEXT, notify=True))
@@ -555,7 +625,8 @@ class MainWindow(QMainWindow):
         self._cells_count_combo.setToolTip(tr("cells_count_tip"))
         self._temps_title.setText(tr("temp_sensors"))
         self._temps_count_combo.setToolTip(tr("temps_count_tip"))
-        self._battery_combo.setPlaceholderText(tr("no_batteries"))
+        self._all_temps_title.setText(tr("temp_sensors"))
+        self._all_temps_combo.setToolTip(tr("temps_count_tip"))
         for i, row in enumerate(self._cell_rows):
             row.set_name(tr("cell", n=i + 1))
         for i, row in enumerate(self._temp_rows):
@@ -575,6 +646,7 @@ class MainWindow(QMainWindow):
         self._clear_chip.setText(tr("chip_clear"))
         self._cmd_input.setPlaceholderText(tr("cmd_placeholder"))
         self._cmd_send.setText(tr("btn_send"))
+        self._rebuild_overview()
         self._refresh_values()
 
     # ====================================================================
@@ -583,11 +655,25 @@ class MainWindow(QMainWindow):
     def _on_cell_count_changed(self, index: int) -> None:
         self._cell_count = self._cells_count_combo.itemData(index)
         self._rebuild_cells()
+        self._rebuild_overview()
         self._refresh_values()
 
     def _on_temp_count_changed(self, index: int) -> None:
-        self._temp_count = self._temps_count_combo.itemData(index)
+        self._set_temp_count(self._temps_count_combo.itemData(index))
+
+    def _on_all_temp_count_changed(self, index: int) -> None:
+        self._set_temp_count(self._all_temps_combo.itemData(index))
+
+    def _set_temp_count(self, count: int) -> None:
+        """Set the number of temperature sensors and keep both count lists equal."""
+        self._temp_count = count
+        for combo in (self._temps_count_combo, self._all_temps_combo):
+            if combo.currentData() != count:
+                combo.blockSignals(True)
+                combo.setCurrentIndex(combo.findData(count))
+                combo.blockSignals(False)
         self._rebuild_temps()
+        self._rebuild_overview()
         self._refresh_values()
 
     def _rebuild_cells(self) -> None:
@@ -624,11 +710,7 @@ class MainWindow(QMainWindow):
             return
         self._protocol_key = key
         self._store = create_store(key)
-        self._selected = None
-        self._battery_combo.blockSignals(True)
-        self._battery_combo.clear()
-        self._battery_combo.blockSignals(False)
-        self._battery_combo.setEnabled(False)
+        self._reset_battery_combo()
         # the speed of the protocol becomes the selected speed
         default = protocol_settings(key)["can_bitrate_kbps"]
         self._bitrate_combo.setCurrentIndex(max(0, self._bitrate_combo.findData(default)))
@@ -778,14 +860,10 @@ class MainWindow(QMainWindow):
     def _reset_session_data(self) -> None:
         """The list of detected batteries and the values are reset at every (dis)connect."""
         self._store.clear()
-        self._selected = None
         self._rx_count = 0
         self._tx_count = 0
         self._warned_high_address = False
-        self._battery_combo.blockSignals(True)
-        self._battery_combo.clear()
-        self._battery_combo.blockSignals(False)
-        self._battery_combo.setEnabled(False)
+        self._reset_battery_combo()
         self._refresh_counter()
         self._refresh_values()
 
@@ -844,25 +922,40 @@ class MainWindow(QMainWindow):
                         and not self._warned_high_address):
                     self._warned_high_address = True
                     log_items.append((WARN, tr("msg_high_address")))
-            if effect.battery == self._selected:
+            if self._selected in (ALL_KEY, effect.battery):
                 selected_touched = True
 
         self._log_many(log_items)
         self._refresh_counter()
         if list_changed:
             self._battery_combo.setEnabled(True)
-        if selected_touched or (list_changed and self._selected is not None):
+        if selected_touched:
             self._refresh_values()
 
     def _battery_label(self, number: int) -> str:
+        if number == ALL_KEY:
+            return tr("all_batteries")
         label = tr("battery_item", n=number)
         if not self._store.is_online(number):
             label += f" ({tr('offline')})"
         return label
 
-    def _add_battery_item(self, number: int) -> None:
+    def _reset_battery_combo(self) -> None:
+        """Only the "All batteries" item, selected; batteries are added when they are found."""
         combo = self._battery_combo
-        keep = self._selected
+        combo.blockSignals(True)
+        combo.clear()
+        combo.addItem(tr("all_batteries"), ALL_KEY)
+        combo.setCurrentIndex(0)
+        combo.blockSignals(False)
+        combo.setEnabled(False)
+        self._selected = ALL_KEY
+        self._apply_view_mode()
+        self._rebuild_overview()
+
+    def _add_battery_item(self, number: int) -> None:
+        """Add a newly found battery to the list (sorted); the selection does not change."""
+        combo = self._battery_combo
         position = combo.count()
         for i in range(combo.count()):
             if combo.itemData(i) > number:
@@ -870,20 +963,27 @@ class MainWindow(QMainWindow):
                 break
         combo.blockSignals(True)
         combo.insertItem(position, self._battery_label(number), number)
-        if keep is None:
-            combo.setCurrentIndex(position if combo.count() == 1 else 0)
-            self._selected = combo.currentData()
-        else:
-            idx = combo.findData(keep)
-            if idx >= 0:
-                combo.setCurrentIndex(idx)
+        combo.setCurrentIndex(combo.findData(self._selected))
         combo.blockSignals(False)
-        if keep is None:
-            self._refresh_values()
+        combo.setEnabled(True)
+        self._rebuild_overview()
 
     def _on_battery_changed(self, index: int) -> None:
-        self._selected = self._battery_combo.itemData(index) if index >= 0 else None
+        self._selected = self._battery_combo.itemData(index) if index >= 0 else ALL_KEY
+        self._apply_view_mode()
         self._refresh_values()
+
+    def _apply_view_mode(self) -> None:
+        """"All batteries": the table; a single battery: the cell and temperature rows."""
+        all_mode = self._selected == ALL_KEY
+        for widget in (self._cells_box, self._temps_header_box, self._temps_box,
+                       self._pack_lamp, self._pack_info):
+            widget.setVisible(not all_mode)
+        self._overview_scroll.setVisible(all_mode)
+        self._all_temps_title.setVisible(all_mode)
+        self._all_temps_combo.setVisible(all_mode)
+        if all_mode:
+            self._details_label.setVisible(False)
 
     def _refresh_online_labels(self) -> None:
         combo = self._battery_combo
@@ -891,6 +991,71 @@ class MainWindow(QMainWindow):
             label = self._battery_label(combo.itemData(i))
             if combo.itemText(i) != label:
                 combo.setItemText(i, label)
+
+    # ====================================================================
+    # "All batteries" table
+    # ====================================================================
+    def _rebuild_overview(self) -> None:
+        """Create the table: a header row and one row per detected battery.
+
+        Columns: battery, Pack V, Delta mV, Cell1 V ..., Temp1 ... (the counts come from the lists).
+        """
+        _clear_layout(self._ov_grid)
+        self._ov_rows = {}
+        widths = ([72, 78, 74] + [66] * self._cell_count + [58] * self._temp_count)
+        heads = ([tr("tbl_battery"), tr("tbl_pack"), tr("tbl_delta")]
+                 + [tr("tbl_cell", n=i + 1) for i in range(self._cell_count)]
+                 + [tr("tbl_temp", n=i + 1) for i in range(self._temp_count)])
+        for column, (text, width) in enumerate(zip(heads, widths)):
+            label = QLabel(text)
+            label.setObjectName("tblHead")
+            label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self._ov_grid.addWidget(label, 0, column)
+            self._ov_grid.setColumnMinimumWidth(column, width)
+        self._ov_grid.setColumnStretch(len(heads), 1)
+
+        for row, number in enumerate(self._store.numbers(), start=1):
+            name = QLabel(tr("tbl_batt", n=number))
+            name.setObjectName("tblName")
+            pack = TableCell(widths[1])
+            delta = TableCell(widths[2])
+            cells = [TableCell(66) for _ in range(self._cell_count)]
+            temps = [TableCell(58) for _ in range(self._temp_count)]
+            self._ov_grid.addWidget(name, row, 0)
+            for column, cell in enumerate([pack, delta] + cells + temps, start=1):
+                self._ov_grid.addWidget(cell, row, column)
+            self._ov_rows[number] = {"pack": pack, "delta": delta, "cells": cells, "temps": temps}
+
+        self._refresh_overview()
+        # new widgets are hidden until the event loop shows them, so the height is fitted later
+        QTimer.singleShot(0, self._fit_overview_height)
+
+    def _fit_overview_height(self) -> None:
+        """Make the table area as tall as its rows (+ room for the horizontal scroll bar)."""
+        self._ov_content.layout().activate()
+        bar = self._overview_scroll.horizontalScrollBar().sizeHint().height()
+        self._overview_scroll.setFixedHeight(self._ov_content.sizeHint().height() + bar + 2)
+
+    def _refresh_overview(self) -> None:
+        """Fill the table with the current values; red = highest, blue = lowest in a row."""
+        for number, widgets in self._ov_rows.items():
+            data = self._store.get(number)
+            summary = data.summary if data else {}
+            widgets["pack"].set_value(_number_part(summary.get("pack")))
+            widgets["delta"].set_value(_number_part(summary.get("delta")))
+
+            cells = [data.cells_mv[i] if data else None for i in range(self._cell_count)]
+            for cell, mv, extreme in zip(widgets["cells"], cells, _extreme_states(cells)):
+                if mv is None:
+                    cell.set_value(NO_VALUE)
+                    continue
+                suspicious = not (config.CELL_SUSPICIOUS_MIN_MV <= mv
+                                  <= config.CELL_SUSPICIOUS_MAX_MV)
+                cell.set_value(f"{mv / 1000:.3f}", extreme or ("warn" if suspicious else ""))
+
+            temps = [data.temps_c[i] if data else None for i in range(self._temp_count)]
+            for cell, temp, extreme in zip(widgets["temps"], temps, _extreme_states(temps)):
+                cell.set_value(NO_VALUE if temp is None else str(temp), extreme)
 
     # ====================================================================
     # Showing the values
@@ -901,7 +1066,10 @@ class MainWindow(QMainWindow):
         self._counter.setText(f"{total:04d}")
 
     def _refresh_values(self) -> None:
-        data = self._store.get(self._selected) if self._selected is not None else None
+        if self._selected == ALL_KEY:
+            self._refresh_overview()
+            return
+        data = self._store.get(self._selected)
 
         # cells: the highest value is red, the lowest is blue
         cells = [data.cells_mv[i] if data else None for i in range(len(self._cell_rows))]
@@ -937,7 +1105,19 @@ class MainWindow(QMainWindow):
     def _refresh_indicators(self) -> None:
         """Redraw the lamps: green flash on a new value, orange when the value is stale."""
         now = time.monotonic()
-        data = self._store.get(self._selected) if self._selected is not None else None
+        if self._selected == ALL_KEY:
+            for number, widgets in self._ov_rows.items():
+                data = self._store.get(number)
+                if data is None:
+                    continue
+                widgets["pack"].set_lamp(_lamp_state(data.pack_seen, now))
+                widgets["delta"].set_lamp(_lamp_state(data.delta_seen, now))
+                for i, cell in enumerate(widgets["cells"]):
+                    cell.set_lamp(_lamp_state(data.cells_seen[i], now))
+                for i, cell in enumerate(widgets["temps"]):
+                    cell.set_lamp(_lamp_state(data.temps_seen[i], now))
+            return
+        data = self._store.get(self._selected)
         self._pack_lamp.set_state(_lamp_state(data.pack_seen if data else None, now))
         for i, row in enumerate(self._cell_rows):
             row.set_lamp(_lamp_state(data.cells_seen[i] if data else None, now))
@@ -1030,6 +1210,7 @@ class MainWindow(QMainWindow):
         style.polish(self._record_chip)
         self._cells_count_combo.setEnabled(not recording)
         self._temps_count_combo.setEnabled(not recording)
+        self._all_temps_combo.setEnabled(not recording)
 
     # ====================================================================
     # Transmit

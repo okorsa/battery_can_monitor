@@ -43,6 +43,7 @@ class BatteryData:
     temps_c: list = field(default_factory=lambda: [None] * config.TEMP_COUNT_MAX)
     temps_seen: list = field(default_factory=lambda: [None] * config.TEMP_COUNT_MAX)
     pack_seen: float | None = None                       # time (monotonic) of the last pack value
+    delta_seen: float | None = None                      # time (monotonic) of the last cell delta
     summary: dict = field(default_factory=dict)          # {text key: value} shown next to "Pack"
     details: dict = field(default_factory=dict)          # {text key: value} shown in the extra line
     last_seen: float = 0.0                               # time (monotonic) of the last frame
@@ -180,6 +181,7 @@ class BatteryStore(ProtocolStore):
         elif group == 0x04 and ftype == 0x0D:
             # 0x040D: byte 5 = cell voltage difference, mV
             battery.summary["delta"] = f"{d[5]} mV"
+            battery.delta_seen = now
         # 0x0409 (max/min cell) is not displayed; 0x040A/0B/0C (ASCII identification)
         # only confirm the presence of the battery.
 
