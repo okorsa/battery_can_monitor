@@ -17,13 +17,10 @@ The adapter is connected to the battery CAN bus through the Ethernet (RJ45) port
 |----------|---------|
 | 7        | CAN-Hi  |
 | 8        | CAN-Low |
+| 2        | +12 V   |
+| 3        | GND     |
 
 Pins 2 and 3 are needed to power the HVMU board when it is connected without the main module (master):
-
-| Pin | Signal |
-|-----|--------|
-| 2   | +12 V  |
-| 3   | GND    |
 
 ## How to run
 
