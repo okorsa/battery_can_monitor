@@ -3,7 +3,7 @@ HV Deye can monitor
 
 A Python + PySide6 program for monitoring high-voltage batteries through a USB-CAN adapter:
 cell voltages, temperature sensors, a log of all CAN frames, sending your own frames and
-recording data to CSV files. Version 0.5.1.
+recording data to CSV files. Version 0.6.
 
 Tested with a Deye BOS-GM5.1 battery and a USB-CAN Analyzer (V8.00) adapter.
 Connect the adapter to the last communication port of the battery, in place of the
@@ -53,7 +53,19 @@ The data goes the same way as from a real adapter, so everything works in DEMO, 
   only pack-level data is available: voltage, current, SOC, SOH, temperature, limits, flags;
   there are no cells, so `--` is shown).
   The CAN speed is chosen in a separate list. After connecting, the port, protocol and speed lists are disabled.
-- The battery list has the item **All batteries** (selected by default): two tables with a row per battery
+- **All batteries** shows **bar charts** by default (the **Chart** / **Table** buttons switch to the tables below):
+  one bar per cell, grouped by battery with a title like `Batt 1 (52.8 V)` and a blue line between batteries; the
+  second chart shows the temperatures. Hover a bar to see the exact value (e.g. `3.308 V`).
+  - Colors: `Blue - white - red` (coolwarm, the average value is white) or `Blue to red` (straight gradient);
+    the lowest value of all batteries is blue, the highest is red. Choose it in the list next to the buttons
+    (default: `CHART_COLOR_SCHEME` in `config.py`).
+  - The scale limits are multiples of 5 mV (1 °C for temperatures): the top is the highest value rounded up, the
+    bottom is the lowest value rounded down. A limit grows by one step when a value goes beyond it and moves back
+    only when the value is 2 steps (0.010 V) inside it. Between the limits there are 1 to 5 divisions
+    (`CHART_MIN_DIVISIONS`, `CHART_MAX_DIVISIONS`). The lowest 10% of the height is always filled.
+  - A bar is shown at 20% opacity while its value was just updated (as long as the lamp flashes) and permanently
+    when there is no new value for more than `INDICATOR_STALE_TIMEOUT_S`.
+- The **Table** view of **All batteries**: two tables with a row per battery
   (rows are named like the list items, `Battery №1` ...): voltages (`Pack V`, `Delta mV`, `Cell1 V` ... `CellN V`)
   and, below them, temperatures (`Temp1 °C` ... `TempM °C`). Every value has its own activity lamp. If the table is wider than the window, it scrolls
   horizontally. Select a single battery to see its cells in the usual list.

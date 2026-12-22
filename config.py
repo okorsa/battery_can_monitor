@@ -5,7 +5,7 @@ Every option below is commented. Edit values here, not in the program code.
 
 # --- Version -------------------------------------------------------------------
 # Program version. Big changes: 0.3 -> 0.4 -> 0.5, small fixes: 0.4.1, 0.4.2 ...
-VERSION = "0.5.1"
+VERSION = "0.6"
 
 # --- Language ------------------------------------------------------------------
 # Language used on the first start ("en" or "uk"). The user's choice made with the
@@ -91,6 +91,21 @@ CELL_SUSPICIOUS_MAX_MV = 4200          # cell voltage above this is highlighted 
 INDICATOR_FLASH_S = 0.3                # how long the lamp is green after a packet with a value
 INDICATOR_STALE_TIMEOUT_S = 10.0       # no new value for this long -> the lamp turns orange
 INDICATOR_REFRESH_MS = 100             # how often the lamps are redrawn, milliseconds
+
+# --- Bar charts ("All batteries" view) --------------------------------------------------
+CHART_DEFAULT_VIEW = "chart"        # what "All batteries" shows at start: "chart" or "table"
+# Bar colors: "coolwarm" = blue - white (average value) - red, "blue_red" = straight gradient
+# from blue (lowest value) to red (highest). Can also be changed in the program.
+CHART_COLOR_SCHEME = "coolwarm"
+CHART_VOLT_STEP_MV = 5              # voltage scale limits and marks are multiples of this, mV
+CHART_TEMP_STEP_C = 1               # temperature scale limits and marks are multiples of this, degC
+CHART_MIN_DIVISIONS = 1             # division lines between the lower and the upper limit: at least
+CHART_MAX_DIVISIONS = 5             # ... and at most this many
+CHART_BASE_FRACTION = 0.10          # lowest part of the chart height that is always filled
+CHART_FLASH_OPACITY = 0.2           # bar opacity while its value was just updated (lamp flash time)
+CHART_STALE_OPACITY = 0.2           # bar opacity when there is no new value for too long
+CHART_VOLT_HEIGHT = 250             # height of the voltage chart, pixels
+CHART_TEMP_HEIGHT = 170             # height of the temperature chart, pixels
 
 # --- Saving data and logs ----------------------------------------------------------------
 # All files are written to the folder LOG_DIR_NAME inside the program folder

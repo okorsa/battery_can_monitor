@@ -9,6 +9,7 @@ import config
 import recorder
 import styles
 from app_icon import make_icon
+from chart import SCHEMES, BarChart, ChartGroup
 from can_adapter import AdapterError, CanAdapter, list_serial_ports
 from can_frame import FrameParseError, format_frame, parse_text_frame
 from i18n import available_languages, get_language, set_language, tr
@@ -17,7 +18,7 @@ from protocols import create_store, protocol_settings
 from PySide6.QtCore import QPointF, QSettings, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QPainter, QPen, QPolygonF, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (
-    QApplication, QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel,
+    QApplication, QButtonGroup, QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel,
     QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QPushButton,
     QScrollArea, QSplitter, QVBoxLayout, QWidget,
 )
@@ -218,6 +219,13 @@ class MainWindow(QMainWindow):
         self._settings = QSettings("DeyeCan", "CANBatteryMonitor")
         saved_language = str(self._settings.value("language", config.DEFAULT_LANGUAGE))
         set_language(saved_language)
+        # what "All batteries" shows ("chart" / "table") and the bar color scheme
+        self._all_view = str(self._settings.value("all_view", config.CHART_DEFAULT_VIEW))
+        if self._all_view not in ("chart", "table"):
+            self._all_view = "chart"
+        self._chart_scheme = str(self._settings.value("chart_scheme", config.CHART_COLOR_SCHEME))
+        if self._chart_scheme not in SCHEMES:
+            self._chart_scheme = "coolwarm"
 
         self.setWindowIcon(make_icon())
         self.resize(*styles.WINDOW_SIZE)
@@ -404,6 +412,28 @@ class MainWindow(QMainWindow):
         header.addStretch(1)
         header.addWidget(self._pack_lamp, 0, Qt.AlignmentFlag.AlignVCenter)
         header.addWidget(self._pack_info)
+        # "All batteries" view: chart / table switch and the bar color scheme
+        self._view_chart_chip = QPushButton()
+        self._view_table_chip = QPushButton()
+        self._view_group = QButtonGroup(self)
+        self._view_group.setExclusive(True)
+        for chip in (self._view_chart_chip, self._view_table_chip):
+            chip.setObjectName("chip")
+            chip.setCheckable(True)
+            chip.setFixedHeight(styles.SMALL_CONTROL_HEIGHT)
+            chip.setCursor(Qt.CursorShape.PointingHandCursor)
+            self._view_group.addButton(chip)
+            header.addWidget(chip)
+        (self._view_chart_chip if self._all_view == "chart"
+         else self._view_table_chip).setChecked(True)
+        self._scheme_combo = ChevronComboBox()
+        self._scheme_combo.setObjectName("inputCombo")
+        self._scheme_combo.setFixedHeight(styles.SMALL_CONTROL_HEIGHT)
+        self._scheme_combo.setMinimumWidth(190)
+        for scheme in SCHEMES:
+            self._scheme_combo.addItem("", scheme)      # texts are set in _retranslate()
+        self._scheme_combo.setCurrentIndex(self._scheme_combo.findData(self._chart_scheme))
+        header.addWidget(self._scheme_combo)
         header.addWidget(self._battery_combo)
         layout.addLayout(header)
 
@@ -416,6 +446,14 @@ class MainWindow(QMainWindow):
         # --- "All batteries": voltage table (one row per battery) ---
         self._overview_scroll, self._ov_content, self._ov_grid = self._make_table()
         layout.addWidget(self._overview_scroll)
+        # --- "All batteries": voltage bar chart ---
+        self._volt_chart = BarChart(
+            config.CHART_VOLT_STEP_MV,
+            fmt_value=lambda v: f"{v / 1000:.3f} V",
+            fmt_tick=lambda v: f"{v / 1000:.3f}")
+        self._volt_chart.setFixedHeight(config.CHART_VOLT_HEIGHT)
+        self._volt_chart.set_scheme(self._chart_scheme)
+        layout.addWidget(self._volt_chart)
 
         # --- cells of one battery (rebuilt when the count changes) ---
         self._cells_box = QWidget()
@@ -440,6 +478,14 @@ class MainWindow(QMainWindow):
         # --- "All batteries": temperature table ---
         self._tov_scroll, self._tov_content, self._tov_grid = self._make_table()
         layout.addWidget(self._tov_scroll)
+        # --- "All batteries": temperature bar chart ---
+        self._temp_chart = BarChart(
+            config.CHART_TEMP_STEP_C,
+            fmt_value=lambda v: f"{v} \u00B0C",
+            fmt_tick=lambda v: str(v))
+        self._temp_chart.setFixedHeight(config.CHART_TEMP_HEIGHT)
+        self._temp_chart.set_scheme(self._chart_scheme)
+        layout.addWidget(self._temp_chart)
         self._temps_box = QWidget()
         self._temps_grid = QGridLayout(self._temps_box)
         self._temps_grid.setContentsMargins(0, 0, 0, 0)
@@ -561,6 +607,8 @@ class MainWindow(QMainWindow):
         self._cells_count_combo.currentIndexChanged.connect(self._on_cell_count_changed)
         self._temps_count_combo.currentIndexChanged.connect(self._on_temp_count_changed)
         self._battery_combo.currentIndexChanged.connect(self._on_battery_changed)
+        self._view_chart_chip.toggled.connect(self._on_view_changed)
+        self._scheme_combo.currentIndexChanged.connect(self._on_scheme_changed)
         self._reset_btn.clicked.connect(
             lambda: self._send_text(config.CMD_RESET_TEXT, notify=True))
         self._info_btn.clicked.connect(
@@ -626,6 +674,12 @@ class MainWindow(QMainWindow):
         self._counter_caption.setText(tr("packets"))
         self._apply_status()
 
+        self._view_chart_chip.setText(tr("view_chart"))
+        self._view_table_chip.setText(tr("view_table"))
+        self._scheme_combo.setToolTip(tr("chart_scheme_tip"))
+        for i in range(self._scheme_combo.count()):
+            self._scheme_combo.setItemText(
+                i, tr(f"chart_scheme_{self._scheme_combo.itemData(i)}"))
         self._cells_title.setText(tr("battery_cells"))
         self._cells_count_combo.setToolTip(tr("cells_count_tip"))
         self._temps_title.setText(tr("temp_sensors"))
@@ -965,14 +1019,61 @@ class MainWindow(QMainWindow):
         self._refresh_values()
 
     def _apply_view_mode(self) -> None:
-        """"All batteries": two tables (voltages, temperatures); one battery: the usual rows."""
+        """"All batteries": a bar chart or a table (voltages and temperatures);
+        one battery: the usual rows."""
         all_mode = self._selected == ALL_KEY
+        chart_mode = all_mode and self._all_view == "chart"
+        table_mode = all_mode and self._all_view == "table"
         for widget in (self._cells_box, self._temps_box, self._pack_lamp, self._pack_info):
             widget.setVisible(not all_mode)
-        self._overview_scroll.setVisible(all_mode)
-        self._tov_scroll.setVisible(all_mode)
+        self._overview_scroll.setVisible(table_mode)
+        self._tov_scroll.setVisible(table_mode)
+        self._volt_chart.setVisible(chart_mode)
+        self._temp_chart.setVisible(chart_mode)
+        self._view_chart_chip.setVisible(all_mode)
+        self._view_table_chip.setVisible(all_mode)
+        self._scheme_combo.setVisible(chart_mode)
         if all_mode:
             self._details_label.setVisible(False)
+
+    def _on_view_changed(self, chart_checked: bool) -> None:
+        """Chart / Table chips of the "All batteries" view."""
+        self._all_view = "chart" if chart_checked else "table"
+        try:
+            self._settings.setValue("all_view", self._all_view)
+        except Exception:
+            pass
+        self._apply_view_mode()
+        self._refresh_values()
+
+    def _on_scheme_changed(self, index: int) -> None:
+        self._chart_scheme = self._scheme_combo.itemData(index)
+        try:
+            self._settings.setValue("chart_scheme", self._chart_scheme)
+        except Exception:
+            pass
+        self._volt_chart.set_scheme(self._chart_scheme)
+        self._temp_chart.set_scheme(self._chart_scheme)
+
+    def _refresh_charts(self) -> None:
+        """Give the bar charts the current values of all batteries."""
+        volt, temp = [], []
+        for number in self._store.numbers():
+            data = self._store.get(number)
+            name = tr("battery_item", n=number)
+            cells, temps = self._cell_count, self._temp_count
+            volt.append(ChartGroup(
+                title=tr("chart_title_pack", n=number,
+                         pack=data.summary.get("pack") or NO_VALUE),
+                name=name, values=list(data.cells_mv[:cells]),
+                seen=list(data.cells_seen[:cells]),
+                cell_names=[tr("cell", n=i + 1) for i in range(cells)]))
+            temp.append(ChartGroup(
+                title=tr("chart_title", n=number), name=name,
+                values=list(data.temps_c[:temps]), seen=list(data.temps_seen[:temps]),
+                cell_names=[tr("temp", n=i + 1) for i in range(temps)]))
+        self._volt_chart.set_groups(volt)
+        self._temp_chart.set_groups(temp)
 
     def _refresh_online_labels(self) -> None:
         combo = self._battery_combo
@@ -1085,6 +1186,7 @@ class MainWindow(QMainWindow):
     def _refresh_values(self) -> None:
         if self._selected == ALL_KEY:
             self._refresh_overview()
+            self._refresh_charts()
             return
         data = self._store.get(self._selected)
 
@@ -1123,6 +1225,9 @@ class MainWindow(QMainWindow):
         """Redraw the lamps: green flash on a new value, orange when the value is stale."""
         now = time.monotonic()
         if self._selected == ALL_KEY:
+            if self._all_view == "chart":
+                self._volt_chart.update()      # bar brightness depends on the time
+                self._temp_chart.update()
             for number, widgets in self._ov_rows.items():
                 data = self._store.get(number)
                 if data is None:
