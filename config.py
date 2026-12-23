@@ -5,7 +5,7 @@ Every option below is commented. Edit values here, not in the program code.
 
 # --- Version -------------------------------------------------------------------
 # Program version. Big changes: 0.3 -> 0.4 -> 0.5, small fixes: 0.4.1, 0.4.2 ...
-VERSION = "0.6"
+VERSION = "0.6.1"
 
 # --- Language ------------------------------------------------------------------
 # Language used on the first start ("en" or "uk"). The user's choice made with the
@@ -102,8 +102,8 @@ CHART_TEMP_STEP_C = 1               # temperature scale limits and marks are mul
 CHART_MIN_DIVISIONS = 1             # division lines between the lower and the upper limit: at least
 CHART_MAX_DIVISIONS = 5             # ... and at most this many
 CHART_BASE_FRACTION = 0.10          # lowest part of the chart height that is always filled
-CHART_FLASH_OPACITY = 0.2           # bar opacity while its value was just updated (lamp flash time)
-CHART_STALE_OPACITY = 0.2           # bar opacity when there is no new value for too long
+CHART_FLASH_OPACITY = 0.9           # bar brightness while its value was just updated (lamp flash time): 10% dimmer
+CHART_STALE_OPACITY = 0.8           # bar brightness when there is no new value for too long: 20% dimmer
 CHART_VOLT_HEIGHT = 250             # height of the voltage chart, pixels
 CHART_TEMP_HEIGHT = 170             # height of the temperature chart, pixels
 
